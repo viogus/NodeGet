@@ -29,7 +29,8 @@ runs:
       shell: bash
       run: |
         sudo apt-get update
-        sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev musl-tools musl-dev musl upx libclang1        
+        # libclang-dev 是不带版本号的元包：Ubuntu 26.04 起已没有 libclang1 这个包名
+        sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev musl-tools musl-dev musl upx libclang-dev
 
     - name: Setup Rust toolchain
       uses: dtolnay/rust-toolchain@stable
