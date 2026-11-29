@@ -46,7 +46,8 @@ pub async fn js_nodeget(json: String, worker: Opt<Option<String>>) -> StdResult<
             serde_json::from_str(trimmed).map_err(|e| js_error("jsonrpc_parse", e.to_string()))?;
 
         for item in &items {
-            crate::js_audit::record(worker.as_deref(), method_of(item.get()));
+            let method = method_of(item.get());
+            crate::js_audit::record(worker.as_deref(), &method);
         }
 
         let items_len = items.len();
@@ -85,7 +86,8 @@ pub async fn js_nodeget(json: String, worker: Opt<Option<String>>) -> StdResult<
             trimmed.to_owned()
         };
 
-        crate::js_audit::record(worker.as_deref(), method_of(&json));
+        let method = method_of(&json);
+        crate::js_audit::record(worker.as_deref(), &method);
 
         let response = spawn_on_server_runtime(async move {
             let service = get_js_worker_service()
@@ -106,15 +108,21 @@ pub async fn js_nodeget(json: String, worker: Opt<Option<String>>) -> StdResult<
 }
 
 /// 只解析 JSON-RPC 请求的 `method` 字段，供审计使用。
+///
+/// 必须使用 `Cow<'a, str>` 而非裸 `&'a str`：无转义时仍走零拷贝 `Cow::Borrowed`，
+/// 含 JSON 转义（如 `\u0065`）时自动反转义为 `Cow::Owned`，防止脚本用转义绕过敏感方法匹配。
 #[derive(serde::Deserialize)]
 struct MethodOnly<'a> {
     #[serde(borrow)]
-    method: &'a str,
+    method: std::borrow::Cow<'a, str>,
 }
 
 /// 提取请求的 `method`；任何解析失败都返回占位符，绝不影响正常分发。
-fn method_of(request: &str) -> &str {
-    serde_json::from_str::<MethodOnly<'_>>(request).map_or("<unparsed>", |parsed| parsed.method)
+fn method_of(request: &str) -> std::borrow::Cow<'_, str> {
+    serde_json::from_str::<MethodOnly<'_>>(request)
+        .map_or(std::borrow::Cow::Borrowed("<unparsed>"), |parsed| {
+            parsed.method
+        })
 }
 
 #[cfg(test)]
@@ -123,10 +131,14 @@ mod tests {
     use rquickjs::function::{FromParam, Opt};
 
     #[test]
-    fn method_of_extracts_rpc_method() {
+    fn method_of_extracts_rpc_method_including_unicode_escapes() {
         let request =
             r#"{"jsonrpc":"2.0","method":"task_create_task_blocking","params":{},"id":"1"}"#;
         assert_eq!(method_of(request), "task_create_task_blocking");
+        // 对抗性验证：含 JSON Unicode 转义的方法名必须被反转义还原，不得退化为 <unparsed>
+        let escaped =
+            r#"{"jsonrpc":"2.0","method":"nodeget-server_\u0065xec_sql","params":{},"id":1}"#;
+        assert_eq!(method_of(escaped), "nodeget-server_exec_sql");
         // 解析失败只返回占位符，不影响分发
         assert_eq!(method_of("not json"), "<unparsed>");
         assert_eq!(method_of("{}"), "<unparsed>");

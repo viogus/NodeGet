@@ -12,6 +12,11 @@ use serde_json::value::RawValue;
 use std::collections::HashMap;
 use tracing::{debug, warn};
 
+/// 单次 `kv_get_multi_value` 允许传入的最大请求项数量。
+const MAX_MULTI_KEY_ITEMS: usize = 1_000;
+/// 单次 `kv_get_multi_value` 允许返回的最大总条目数（防止多个 `*` 通配符放大导致 OOM）。
+const MAX_MULTI_VALUE_RESULTS: usize = 10_000;
+
 /// 从通配符 key pattern 中提取前缀部分
 ///
 /// - `metadata_*` → `Some("metadata_")`
@@ -55,6 +60,13 @@ pub async fn get_multi_value(
                 NodegetError::InvalidInput("namespace_key cannot be empty".to_owned()).into(),
             );
         }
+        if namespace_key.len() > MAX_MULTI_KEY_ITEMS {
+            warn!(target: "kv", count = namespace_key.len(), "验证失败: namespace_key 数量超限");
+            return Err(NodegetError::InvalidInput(format!(
+                "namespace_key exceeds maximum of {MAX_MULTI_KEY_ITEMS} items"
+            ))
+            .into());
+        }
 
         // 先做完整权限校验：任一项无权限则直接拒绝（namespace/key 合法性由 check 内的 validate_* 保证）
         for item in &namespace_key {
@@ -76,6 +88,12 @@ pub async fn get_multi_value(
             // 仅为读 1 个精确 key 而全量加载）。若 namespace 已在缓存中（前面的
             // 通配符请求加载），则复用缓存避免重复查询。
             if wildcard_prefix(&key_pattern).is_none() {
+                if output.len() >= MAX_MULTI_VALUE_RESULTS {
+                    return Err(NodegetError::InvalidInput(format!(
+                        "get_multi_value result count exceeds maximum of {MAX_MULTI_VALUE_RESULTS}"
+                    ))
+                    .into());
+                }
                 let value = if let Some(store) = namespace_cache.get(&namespace) {
                     store.get(&key_pattern).cloned().unwrap_or(Value::Null)
                 } else {
@@ -117,6 +135,12 @@ pub async fn get_multi_value(
 
             for key in matched_keys {
                 if let Some(value) = kv_store.get(key) {
+                    if output.len() >= MAX_MULTI_VALUE_RESULTS {
+                        return Err(NodegetError::InvalidInput(format!(
+                            "get_multi_value result count exceeds maximum of {MAX_MULTI_VALUE_RESULTS}"
+                        ))
+                        .into());
+                    }
                     output.push(KvValueItem {
                         namespace: namespace.clone(),
                         key: key.to_owned(),

@@ -3,7 +3,7 @@
 use crate::rpc::to_rpc_error;
 use ng_core::error::NodegetError;
 use ng_core::permission::token_auth::TokenOrAuth;
-use sea_orm::{DatabaseBackend, DatabaseConnection, FromQueryResult, Statement};
+use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, FromQueryResult, Statement};
 use serde::Serialize;
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
@@ -132,14 +132,47 @@ async fn query_postgres(db: &DatabaseConnection) -> anyhow::Result<BTreeMap<Stri
         return Ok(BTreeMap::new());
     }
 
-    // 使用 unnest 将表名数组展开，一次查询获取所有表大小，避免 N+1 round-trip
-    let size_sql = r"
+    // 探测是否安装了 timescaledb 扩展：hypertable 的真实数据存放在 `_timescaledb_internal`
+    // 子分片中，对父表调 `pg_total_relation_size` 只会返回空壳大小（~8-24 KB），必须用 `hypertable_size`。
+    let has_timescale = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT 1 FROM pg_extension WHERE extname = 'timescaledb' LIMIT 1".to_owned(),
+        ))
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+
+    // 使用 format('%I.%I', current_schema(), t.name)::regclass 安全支持大小写/特殊字符表名与当前 schema
+    let size_sql = if has_timescale {
+        r"
         SELECT
             t.name AS table_name,
-            COALESCE(pg_total_relation_size(t.name::regclass), 0) AS table_size
+            COALESCE(
+                CASE
+                    WHEN EXISTS (
+                        SELECT 1 FROM timescaledb_information.hypertables h
+                        WHERE h.hypertable_schema = current_schema()
+                          AND h.hypertable_name = t.name
+                    )
+                    THEN hypertable_size(format('%I.%I', current_schema(), t.name)::regclass)
+                    ELSE pg_total_relation_size(format('%I.%I', current_schema(), t.name)::regclass)
+                END,
+                0
+            ) AS table_size
         FROM unnest($1::text[]) AS t(name)
         ORDER BY t.name
-    ";
+        "
+    } else {
+        r"
+        SELECT
+            t.name AS table_name,
+            COALESCE(pg_total_relation_size(format('%I.%I', current_schema(), t.name)::regclass), 0) AS table_size
+        FROM unnest($1::text[]) AS t(name)
+        ORDER BY t.name
+        "
+    };
     let rows = TableSizeRow::find_by_statement(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
         size_sql,

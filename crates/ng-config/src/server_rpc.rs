@@ -159,10 +159,25 @@ pub async fn edit_config(token: String, config_string: String) -> jsonrpsee::cor
         ensure_super_token(&token).await?;
         debug!(target: "server", "Super token verified for edit_config");
 
-        // 2. 预解析配置字符串，验证 TOML 格式正确性（不使用解析结果）
-        let _parsed: ServerConfig = toml::from_str(&config_string)
+        // 2. 预解析配置字符串，验证 TOML 格式与关键监听地址合法性（避免热重载时 panic）
+        let parsed: ServerConfig = toml::from_str(&config_string)
             .map_err(|e| NodegetError::ParseError(format!("Config parse error: {e}")))?;
-        debug!(target: "server", "Config string parsed successfully");
+        parsed
+            .ws_listener
+            .parse::<std::net::SocketAddr>()
+            .map_err(|e| {
+                NodegetError::InvalidInput(format!(
+                    "Invalid ws_listener address '{}': {e}",
+                    parsed.ws_listener
+                ))
+            })?;
+        if parsed.tls_cert.is_some() != parsed.tls_key.is_some() {
+            return Err(NodegetError::InvalidInput(
+                "tls_cert and tls_key must be configured together".to_owned(),
+            )
+            .into());
+        }
+        debug!(target: "server", "Config string parsed and validated successfully");
 
         // 3. 获取全局配置文件路径并验证安全性
         let config_path = get_server_config_path()
@@ -172,20 +187,17 @@ pub async fn edit_config(token: String, config_string: String) -> jsonrpsee::cor
         validate_config_path(config_path)?;
         debug!(target: "server", path = %config_path, "Config path validated");
 
-        // 4. 原子写入：先写临时文件，再 rename 覆盖原文件
+        // 4. 原子写入：先写临时文件并继承原文件权限（默认 0600），再 rename 覆盖原文件
         // 附加随机 UUID 后缀防止并发 edit_config 覆盖彼此的临时文件
         let temp_path = format!("{config_path}.tmp.{}", uuid::Uuid::new_v4());
-        tokio::fs::write(&temp_path, config_string)
-            .await
-            .map_err(|e| NodegetError::Other(format!("Failed to write temp config file: {e}")))?;
-        debug!(target: "server", temp_path = %temp_path, "Temp config file written");
-
-        if let Err(e) = tokio::fs::rename(&temp_path, config_path).await {
-            // 清理临时文件（await 确保实际执行删除）
-            let _ = tokio::fs::remove_file(&temp_path).await;
-            return Err(NodegetError::Other(format!("Failed to rename config file: {e}")).into());
-        }
-        debug!(target: "server", "Config file renamed from temp to target");
+        crate::config::write_config_atomically(
+            Path::new(config_path),
+            Path::new(&temp_path),
+            &config_string,
+        )
+        .await
+        .map_err(|e| NodegetError::Other(format!("Failed to write config file: {e}")))?;
+        debug!(target: "server", "Config file atomically updated");
 
         // 5. 触发热重载通知
         if let Some(notify) = get_reload_notify() {

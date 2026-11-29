@@ -17,9 +17,17 @@ use ng_js_runtime::{
 };
 use sea_orm::{ActiveModelTrait, ActiveValue, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde_json::Value;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tracing::{debug, error, info, trace, warn};
+
+/// 全局同时运行的 `inlineCall` 阻塞任务上限，防止 `Promise.all` 扇出耗尽 Tokio `spawn_blocking` 线程池。
+const MAX_CONCURRENT_INLINE_CALLS: usize = 32;
+
+/// `inlineCall` 并发限流信号量。
+static INLINE_CALL_SEMAPHORE: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(MAX_CONCURRENT_INLINE_CALLS));
 
 /// 获取当前 QuickJS 字节码版本号（首字节）。
 ///
@@ -264,7 +272,17 @@ pub async fn run_inline_call_and_record_result(
     })?;
 
     let timeout_duration = match timeout_sec {
-        Some(value) if value.is_finite() && value > 0.0 => Some(Duration::from_secs_f64(value)),
+        Some(value) if value.is_finite() && value > 0.0 => {
+            // 必须使用 try_from_secs_f64：from_secs_f64 在传入 1e20 等超大数时会直接 panic，
+            // 在生产 `--profile minimal`（panic = "abort"）下会杀死整个 nodeget-server 进程。
+            let dur = Duration::try_from_secs_f64(value).map_err(|_| {
+                warn!(target: "js_worker", "验证失败: timeout_sec 超出 Duration 上限: {}", value);
+                NodegetError::InvalidInput(format!(
+                    "timeout_sec exceeds maximum supported duration, got: {value}"
+                ))
+            })?;
+            Some(dur)
+        }
         Some(value) => {
             warn!(target: "js_worker", "验证失败: timeout_sec 无效: {}", value);
             return Err(NodegetError::InvalidInput(format!(
@@ -304,6 +322,11 @@ pub async fn run_inline_call_and_record_result(
         &params,
     )
     .await?;
+
+    let _inline_permit = INLINE_CALL_SEMAPHORE
+        .acquire()
+        .await
+        .map_err(|_| NodegetError::Other("inline_call semaphore closed".to_owned()))?;
 
     let target_script_name = worker_name.clone();
     let run_task = tokio::task::spawn_blocking(move || {

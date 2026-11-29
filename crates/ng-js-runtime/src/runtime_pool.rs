@@ -481,8 +481,11 @@ fn spawn_worker(
         last_bytecode_hash: AtomicU64::new(0),
     });
 
+    // 显式保证 OS 线程栈比 QuickJS C 栈上限至少多出 1 MiB 宿主余量，双重防止栈溢出 SIGSEGV
+    let os_stack_bytes = limits.max_stack_size_bytes.saturating_add(1024 * 1024);
     std::thread::Builder::new()
         .name(format!("js-rt-{script_name}"))
+        .stack_size(os_stack_bytes)
         .spawn(move || worker_loop(&script_name, rx, limits))
         .map_err(|e| anyhow::anyhow!("Failed to spawn JS runtime worker thread: {e}"))?;
 
@@ -603,6 +606,7 @@ async fn execute_on_worker(
     // 审计归属覆盖模块求值 + 调用 + 收尾 drain；必须早于 eval，
     // 否则顶层 await 里发起的 RPC 会在身份为空时被记录。
     let _audit_scope = crate::js_audit::enter_worker(Some(script_name));
+    let _depth_scope = crate::server_runtime::enter_inline_depth(0);
     if runtime_state.is_none() {
         *runtime_state = Some(create_runtime_state(limits).await?);
     }

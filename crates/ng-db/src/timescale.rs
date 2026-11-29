@@ -461,7 +461,8 @@ async fn reconcile_retention_on_skip(
     // 只有两种「应当停止删除」的意图才去摘策略：
     // 显式 retention_days = 0，或该值本身不可用（换算溢出，无法表达保留期）。
     // 其它情况（如只是 chunk 间隔非法）保持原策略不动，只告警。
-    let retention_unusable = config.retention_days > 0 && days_to_ms(config.retention_days).is_err();
+    let retention_unusable =
+        config.retention_days > 0 && days_to_ms(config.retention_days).is_err();
     if !(config.retention_days == 0 || retention_unusable) {
         // 配置仍然要求保留：不要擅自改动它，但要说清「本轮没管它」
         warn!(

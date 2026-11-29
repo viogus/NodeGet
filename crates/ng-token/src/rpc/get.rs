@@ -48,9 +48,23 @@ pub async fn get(token: String, supertoken: Option<String>) -> RpcResult<Box<Raw
                 .into());
             }
 
-            match TokenOrAuth::from_full_token(&token) {
-                Ok(token_or_auth) => get_token(&token_or_auth).await?,
-                Err(_) => get_token_by_key_or_username(&token).await?,
+            // 超级令牌模式下优先按完整 key/username 精确查找（保证 `[agent]:<uuid>` 等含冒号用户名命中），
+            // 未命中时再回退尝试完整凭据认证或切分后的标识符查询。
+            match get_token_by_key_or_username(&token).await {
+                Ok(info) => info,
+                Err(first_err) => {
+                    if let Ok(token_or_auth) = TokenOrAuth::from_full_token(&token)
+                        && let Ok(info) = get_token(&token_or_auth).await
+                    {
+                        info
+                    } else {
+                        let extracted = crate::rpc::utils::extract_target_identifier(&token);
+                        if extracted == token {
+                            return Err(first_err);
+                        }
+                        get_token_by_key_or_username(extracted).await?
+                    }
+                }
             }
         } else {
             let token_or_auth = TokenOrAuth::from_full_token(&token)

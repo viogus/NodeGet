@@ -45,7 +45,6 @@ impl AgentArgs {
             }
         }
 
-        let args = Self::parse();
-        args
+        Self::parse()
     }
 }

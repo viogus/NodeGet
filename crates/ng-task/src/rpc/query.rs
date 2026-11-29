@@ -12,10 +12,45 @@ use ng_db::entity::task;
 use ng_db::rpc::RpcHelper;
 use sea_orm::sea_query::{Alias, BinOper, Expr, LikeExpr};
 use sea_orm::{
-    ColumnTrait, DbBackend, EntityTrait, ExprTrait, Order, QueryFilter, QueryOrder, QuerySelect,
+    ColumnTrait, Condition, DbBackend, EntityTrait, ExprTrait, Order, QueryFilter, QueryOrder,
+    QuerySelect,
 };
 use serde_json::value::RawValue;
 use tracing::{debug, error};
+
+/// 任务类型白名单：必须与 `TaskEventType::task_name()`（types/mod.rs）逐项对齐，
+/// 供 `task_query` 与 `task_delete` 共享校验和默认权限展开。
+pub(crate) const ALL_TASK_TYPES: [&str; 12] = [
+    "ping",
+    "tcp_ping",
+    "http_ping",
+    "http_request",
+    "web_shell",
+    "execute",
+    "read_config",
+    "edit_config",
+    "ip",
+    "version",
+    "dns",
+    "self_update",
+];
+
+/// 构建 SQLite 下匹配顶层 `TaskEventType` 变体名的过滤条件。
+///
+/// `TaskEventType` 在 serde JSON 序列化下仅有两种顶层形态：
+/// - 单元变体（如 `Ip`、`Version`、`ReadConfig`）：`"\"ip\""`
+/// - 带负载变体（如 `Ping(...)`、`HttpRequest(...)`）：`"{\"ping\":{...}}"`
+///
+/// 只匹配这两种顶层形态，既修复单元变体（无冒号）漏查问题，也防止 `HttpRequest.headers`
+/// 等嵌套字段包含同名键（如 `"ping"`）造成跨任务类型误匹配。
+pub(crate) fn sqlite_task_type_condition(type_key: &str) -> Condition {
+    let cast_text = Expr::col(task::Column::TaskEventType).cast_as(Alias::new("text"));
+    let escaped_key = escape_like_pattern(type_key);
+    let object_prefix = LikeExpr::new(format!("{{\"{escaped_key}\":%")).escape('\\');
+    Condition::any()
+        .add(cast_text.clone().eq(format!("\"{type_key}\"")))
+        .add(cast_text.like(object_prefix))
+}
 
 /// 按条件查询任务记录，流式序列化返回
 ///
@@ -38,23 +73,6 @@ pub async fn query(token: String, task_data_query: TaskDataQuery) -> RpcResult<B
         let token_or_auth = TokenOrAuth::from_full_token(&token)
             .map_err(|e| NodegetError::ParseError(format!("Failed to parse token: {e}")))?;
 
-        // 任务类型白名单：必须与 `TaskEventType::task_name()`（types/mod.rs）逐项对齐，
-        // 否则未指定 Type 条件时枚举鉴权会漏掉某个类型。
-        let all_task_types = [
-            "ping",
-            "tcp_ping",
-            "http_ping",
-            "http_request",
-            "web_shell",
-            "execute",
-            "read_config",
-            "edit_config",
-            "ip",
-            "version",
-            "dns",
-            "self_update",
-        ];
-
         let mut scopes = Vec::new();
         let mut has_uuid_condition = false;
         for cond in &task_data_query.condition {
@@ -70,14 +88,19 @@ pub async fn query(token: String, task_data_query: TaskDataQuery) -> RpcResult<B
         let mut requested_types = Vec::new();
         for cond in &task_data_query.condition {
             if let TaskQueryCondition::Type(t) = cond {
+                if !ALL_TASK_TYPES.contains(&t.as_str()) {
+                    return Err(
+                        NodegetError::InvalidInput(format!("Unknown task type: {t}")).into(),
+                    );
+                }
                 requested_types.push(t.clone());
             }
         }
 
         let permissions: Vec<Permission> = if requested_types.is_empty() {
-            all_task_types
+            ALL_TASK_TYPES
                 .iter()
-                .map(|t| Permission::Task(Task::Read(t.to_string())))
+                .map(|t| Permission::Task(Task::Read((*t).to_string())))
                 .collect()
         } else {
             requested_types
@@ -160,15 +183,7 @@ pub async fn query(token: String, task_data_query: TaskDataQuery) -> RpcResult<B
                                 .binary(BinOper::Custom("?"), type_key),
                         );
                     } else {
-                        // SQLite: 转义 LIKE 特殊字符防止注入
-                        let escaped_key = escape_like_pattern(&type_key);
-                        let pattern = format!("%\"{escaped_key}\":%");
-                        let like_expr = LikeExpr::new(pattern).escape('\\');
-                        query = query.filter(
-                            Expr::col(task::Column::TaskEventType)
-                                .cast_as(Alias::new("text"))
-                                .like(like_expr),
-                        );
+                        query = query.filter(sqlite_task_type_condition(&type_key));
                     }
                 }
                 TaskQueryCondition::CronSource(cron_source) => {
@@ -286,5 +301,101 @@ pub async fn query(token: String, task_data_query: TaskDataQuery) -> RpcResult<B
                 Some(json_str),
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ALL_TASK_TYPES, sqlite_task_type_condition};
+    use crate::types::{HttpRequestTask, TaskEventType};
+    use ng_db::entity::task;
+    use sea_orm::{
+        ActiveValue, ConnectionTrait, Database, EntityTrait, QueryFilter, QueryOrder, Set,
+    };
+    use std::collections::BTreeMap;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn sqlite_task_type_condition_matches_unit_and_object_variants_without_nested_leaks() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.execute_unprepared(
+            "CREATE TABLE task (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                uuid TEXT NOT NULL,
+                token TEXT NOT NULL,
+                cron_source TEXT NULL,
+                timestamp INTEGER NULL,
+                success BOOLEAN NULL,
+                error_message TEXT NULL,
+                task_event_type TEXT NOT NULL,
+                task_event_result TEXT NULL,
+                created_at INTEGER NULL
+            );",
+        )
+        .await
+        .unwrap();
+
+        let agent = Uuid::new_v4();
+        let mut headers = BTreeMap::new();
+        headers.insert("ping".to_owned(), "nested-header-must-not-match".to_owned());
+
+        let samples = [
+            TaskEventType::Ip,
+            TaskEventType::Version,
+            TaskEventType::Ping("1.1.1.1".to_owned()),
+            TaskEventType::HttpRequest(HttpRequestTask {
+                url: url::Url::parse("https://example.com").unwrap(),
+                method: "GET".to_owned(),
+                headers,
+                body: None,
+                body_base64: None,
+                ip: None,
+            }),
+        ];
+
+        for evt in samples {
+            task::Entity::insert(task::ActiveModel {
+                id: ActiveValue::default(),
+                uuid: Set(agent),
+                token: Set("tok".to_owned()),
+                cron_source: Set(None),
+                timestamp: Set(Some(1_000)),
+                success: Set(Some(true)),
+                error_message: Set(None),
+                task_event_type: Set(serde_json::to_value(evt).unwrap()),
+                task_event_result: Set(None),
+                created_at: Set(Some(1_000)),
+            })
+            .exec(&db)
+            .await
+            .unwrap();
+        }
+
+        let ip_rows = task::Entity::find()
+            .filter(sqlite_task_type_condition("ip"))
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(ip_rows.len(), 1);
+
+        let version_rows = task::Entity::find()
+            .filter(sqlite_task_type_condition("version"))
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(version_rows.len(), 1);
+
+        // 只命中真正的 Ping 任务，不命中 headers 里含 `"ping":` 的 HttpRequest 任务
+        let ping_rows = task::Entity::find()
+            .filter(sqlite_task_type_condition("ping"))
+            .order_by_asc(task::Column::Id)
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(ping_rows.len(), 1);
+        assert_eq!(ping_rows[0].id, 3);
+
+        assert!(ALL_TASK_TYPES.contains(&"version"));
+        assert!(!ALL_TASK_TYPES.contains(&"headers"));
     }
 }

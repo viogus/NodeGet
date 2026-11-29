@@ -83,19 +83,25 @@ const MAX_KEY_CHARS: usize = 128;
 /// 每次都告警的敏感方法（前缀匹配）：执行 SQL、凭据管理、终端、任意库操作、
 /// 删除类操作。观察期一旦出现这些调用就应当人工确认。
 const SENSITIVE_METHODS: &[&str] = &[
+    // 异常/绕过信号（无法解析的请求或脚本对本机回环发起 HTTP fetch）
+    "<unparsed>",
+    "fetch_loopback",
     // 执行 SQL / 数据库
     "nodeget-server_exec_sql",
     "nodeget-server_get_database_type",
     "db_",
-    // 配置与自更新
+    // 配置、日志与自更新
     "nodeget-server_edit_config",
     "nodeget-server_self_update",
     "nodeget-server_read_config",
+    "nodeget-server_log",
+    "nodeget-server_stream_log",
     // 凭据
     "token_",
     // 终端
     "terminal",
-    // 删除类（含 KV / Agent / 静态资源 / 结果）
+    // 写入与删除类（含 KV / 定时任务 / Agent / 静态资源 / 结果）
+    "kv_create",
     "kv_delete",
     "kv_set_value",
     "task_delete",
@@ -104,9 +110,15 @@ const SENSITIVE_METHODS: &[&str] = &[
     "js-worker_create",
     "js-worker_run",
     "js-result_delete",
+    "crontab_create",
+    "crontab_edit",
+    "crontab_set_enable",
     "crontab_delete",
     "crontab-result_delete",
+    "static-bucket_create",
+    "static-bucket_update",
     "static-bucket_delete",
+    "static-bucket-file_rename",
     "static-bucket-file_delete",
     "static-bucket-file_upload",
     "agent_delete",
@@ -133,10 +145,7 @@ type AuditTable = HashMap<(String, String), Entry>;
 /// 仅测试用：真实条目数（不是 snapshot 的 worker 桶数）。
 #[cfg(test)]
 pub(crate) fn table_len_for_test() -> usize {
-    table()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .len()
+    table().lock().unwrap_or_else(PoisonError::into_inner).len()
 }
 
 /// 仅测试用：清空聚合表（表是进程级全局状态）。
@@ -244,8 +253,7 @@ pub fn record(worker_hint: Option<&str>, method: &str) {
     if let Some(hint) = mismatch {
         // 脚本改过 `__nodeget_current_script_name`：这是高价值信号，但要限流，
         // 否则脚本每次调用都制造一行 WARN。
-        static MISMATCH_WARNED: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
+        static MISMATCH_WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seen = MISMATCH_WARNED.fetch_add(1, Ordering::Relaxed) + 1;
         if seen <= 10 || seen.is_multiple_of(1_000) {
             warn!(
@@ -319,12 +327,26 @@ pub fn ensure_flusher() {
 }
 
 async fn flush_loop() {
+    // 启动后立即同步一次持久化的运行时开关，避免重启后前 5 分钟忽略 `{"enabled": false}`
+    refresh_switch().await;
     loop {
         tokio::time::sleep(FLUSH_INTERVAL).await;
         refresh_switch().await;
-        if let Err(e) = flush_once().await {
+        if ENABLED.load(Ordering::Relaxed)
+            && let Err(e) = flush_once().await
+        {
             warn!(target: "js_audit", error = %e, "js audit flush failed");
         }
+    }
+}
+
+/// 在服务优雅关闭或热重载前主动把当前审计快照刷入 KV（最佳努力，失败只记日志）。
+pub async fn flush_on_shutdown() {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Err(e) = flush_once().await {
+        warn!(target: "js_audit", error = %e, "js audit final flush failed");
     }
 }
 
@@ -416,7 +438,9 @@ mod tests {
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn lock() -> std::sync::MutexGuard<'static, ()> {
-        TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     #[test]

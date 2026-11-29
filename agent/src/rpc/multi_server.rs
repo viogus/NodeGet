@@ -131,6 +131,10 @@ async fn connection_manager(
 
     info!("[{name}] Manager task started");
 
+    // 断连瞬间若从 uplink_rx 取出了消息但发送失败（如 task_upload_task_result），
+    // 缓存在此槽位并在下一轮握手成功后优先重发，避免静默丢弃。
+    let mut pending_uplink: Option<Message> = None;
+
     loop {
         info!("[{name}] Connecting to {url}...");
 
@@ -254,14 +258,24 @@ async fn connection_manager(
             }
         }
 
-        let mut task_resubscribe_interval = if server.allow_task.unwrap_or(false) {
-            Some(tokio::time::interval_at(
-                tokio::time::Instant::now() + Duration::from_mins(1),
-                Duration::from_mins(1),
-            ))
-        } else {
-            None
-        };
+        // 若上一轮连接断开瞬间有尚未送达的上行消息（如 task_upload_task_result），
+        // 在握手与订阅完成后优先重发，避免关键任务回包静默丢失。
+        if let Some(pending) = pending_uplink.take() {
+            if let Err(e) = ws_write.send(pending.clone()).await {
+                error!("[{name}] Write error (retry pending uplink): {e}, triggering reconnect...");
+                pending_uplink = Some(pending);
+                continue;
+            }
+            debug!("[{name}] Re-sent buffered uplink message after reconnect");
+        }
+
+        // 45s 周期保活 / 任务重注册：
+        // - allow_task=true 时重发 task_register_task（刷新会话 + 应用层心跳）
+        // - allow_task=false 时发送轻量级 nodeget-server_uuid，满足服务端入站空闲超时（默认 120s）
+        let mut keepalive_interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(45),
+            Duration::from_secs(45),
+        );
 
         loop {
             tokio::select! {
@@ -270,8 +284,9 @@ async fn connection_manager(
                 msg_res = uplink_rx.recv() => {
                     match msg_res {
                         Ok(msg) => {
-                            if let Err(e) = ws_write.send(msg).await {
+                            if let Err(e) = ws_write.send(msg.clone()).await {
                                 error!("[{name}] Write error: {e}, triggering reconnect...");
+                                pending_uplink = Some(msg);
                                 break;
                             }
                         }
@@ -288,6 +303,10 @@ async fn connection_manager(
                 // WebSocket -> Broadcast Channel (下行数据)
                 ws_msg_opt = ws_read.next() => {
                     match ws_msg_opt {
+                        Some(Ok(Message::Close(frame))) => {
+                            warn!("[{name}] Server sent WebSocket Close ({frame:?}), reconnecting...");
+                            break;
+                        }
                         Some(Ok(msg)) => {
                             // 只处理 Text 帧：解析一次为 `serde_json::Value`，
                             // 包成 `Arc` 后广播，下游订阅者（错误检测、任务派发）
@@ -330,28 +349,26 @@ async fn connection_manager(
                     }
                 }
 
-                // 定时重注册 task（仅 allow_task 时）
-                () = async {
-                if let Some(ref mut interval) = task_resubscribe_interval {
-                    interval.tick().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-                } => {
-                    let rpc = wrap_json_into_rpc_with_id_1(
-                        "task_register_task",
-                        vec![
-                            serde_json::Value::String(token.clone()),
-                            serde_json::Value::String(
-                                crate::config_access::current_agent_uuid_string(),
-                            ),
-                        ],
-                    );
+                // 定时重注册 task / 应用层保活
+                _ = keepalive_interval.tick() => {
+                    let rpc = if server.allow_task.unwrap_or(false) {
+                        wrap_json_into_rpc_with_id_1(
+                            "task_register_task",
+                            vec![
+                                serde_json::Value::String(token.clone()),
+                                serde_json::Value::String(
+                                    crate::config_access::current_agent_uuid_string(),
+                                ),
+                            ],
+                        )
+                    } else {
+                        r#"{"jsonrpc":"2.0","id":1,"method":"nodeget-server_uuid","params":[]}"#.to_owned()
+                    };
                     if let Err(e) = ws_write.send(Message::Text(Utf8Bytes::from(rpc))).await {
-                        error!("[{name}] Write error on task re-sub: {e}, reconnecting...");
+                        error!("[{name}] Write error on keepalive/task re-sub: {e}, reconnecting...");
                         break;
                     }
-                    debug!("[{name}] Task subscription refreshed");
+                    debug!("[{name}] Keepalive / task subscription refreshed");
                 }
             }
         }

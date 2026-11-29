@@ -32,6 +32,10 @@ use uuid::Uuid;
 
 /// 终端消息通道缓冲区大小，防止无界通道导致内存耗尽。
 const TERMINAL_CHANNEL_BUFFER_SIZE: usize = 4096;
+/// 全局同时活跃的终端会话上限，防止未认领或大量并发会话耗尽内存。
+const MAX_TERMINAL_SESSIONS: usize = 256;
+/// Agent 连入后等待 User 认领会话的超时时间（超时未认领则自动关闭并回收槽位）。
+const UNCLAIMED_TERMINAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// 终端全局状态，管理所有活跃的 Agent-User 会话。
 ///
@@ -66,6 +70,9 @@ pub struct SessionSlots {
 
     /// 任务令牌，用于验证 Agent 连接合法性。
     pub task_token: String,
+
+    /// 标记是否已有 User 成功认领该会话。
+    pub attached: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// WebSocket 连接参数，从查询字符串解析。
@@ -179,7 +186,7 @@ async fn handle_agent(
     id: u64,
     state: TerminalState,
 ) {
-    match check_agent(agent_uuid.clone(), task_token.clone(), id).await {
+    match check_agent(agent_uuid.clone(), task_token.clone(), id, terminal_id).await {
         Ok(true) => {}
         Ok(false) => {
             let error_json =
@@ -228,36 +235,62 @@ async fn handle_agent(
     // 存入 Map - 使用 Entry API 避免 TOCTOU 竞态条件
     // std::sync::RwLockWriteGuard 不是 Send，必须在独立作用域内完成，
     // 不能跨 .await 持有，因此先在同步块内完成插入判定，再在外面处理错误。
-    let insert_ok = {
+    let attached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    enum InsertOutcome {
+        Inserted,
+        Duplicate,
+        AtCapacity,
+    }
+    let insert_outcome = {
         use std::collections::hash_map::Entry;
         let mut sessions = state
             .sessions
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match sessions.entry(session_key.clone()) {
-            Entry::Occupied(_) => false,
-            Entry::Vacant(entry) => {
-                entry.insert(SessionSlots {
-                    tx_to_agent,                        // User 将会获取这个 Sender 发送数据给 Agent
-                    rx_from_agent: Some(rx_from_agent), // User 将会拿走这个 Receiver 接收 Agent 的数据
-                    task_token,
-                });
-                true
+        if !sessions.contains_key(&session_key) && sessions.len() >= MAX_TERMINAL_SESSIONS {
+            InsertOutcome::AtCapacity
+        } else {
+            match sessions.entry(session_key.clone()) {
+                Entry::Occupied(_) => InsertOutcome::Duplicate,
+                Entry::Vacant(entry) => {
+                    entry.insert(SessionSlots {
+                        tx_to_agent,                        // User 将会获取这个 Sender 发送数据给 Agent
+                        rx_from_agent: Some(rx_from_agent), // User 将会拿走这个 Receiver 接收 Agent 的数据
+                        task_token,
+                        attached: Arc::clone(&attached),
+                    });
+                    InsertOutcome::Inserted
+                }
             }
         }
     };
-    if !insert_ok {
-        let error_json = generate_error_message(
-            108,
-            &format!("Invalid Input: terminal_id '{terminal_id}' is already active for this agent"),
-        );
-        if let Err(e) = socket
-            .send(Message::Text(Utf8Bytes::from(error_json.to_string())))
-            .await
-        {
-            error!(target: "terminal", error = %e, "Failed to send error message to agent");
+    match insert_outcome {
+        InsertOutcome::Inserted => {}
+        InsertOutcome::Duplicate => {
+            let error_json = generate_error_message(
+                108,
+                &format!(
+                    "Invalid Input: terminal_id '{terminal_id}' is already active for this agent"
+                ),
+            );
+            if let Err(e) = socket
+                .send(Message::Text(Utf8Bytes::from(error_json.to_string())))
+                .await
+            {
+                error!(target: "terminal", error = %e, "Failed to send error message to agent");
+            }
+            return;
         }
-        return;
+        InsertOutcome::AtCapacity => {
+            let error_json = generate_error_message(108, "Terminal session limit reached");
+            if let Err(e) = socket
+                .send(Message::Text(Utf8Bytes::from(error_json.to_string())))
+                .await
+            {
+                error!(target: "terminal", error = %e, "Failed to send error message to agent");
+            }
+            return;
+        }
     }
 
     let (mut ws_sender, mut ws_receiver) = socket.split();
@@ -286,10 +319,25 @@ async fn handle_agent(
     // ws_reader.next()，导致 handle_agent 不返回、session 残留、rx_from_agent 已被
     // take 走，后续 User 重连同一 (agent_uuid, terminal_id) 被 "AlreadyAttached" 拒绝，
     // 且 Agent WS 连接 + send_task 永久悬挂泄漏。改用 select! 任一结束即清理。
+    let unclaimed_timeout = async {
+        tokio::time::sleep(UNCLAIMED_TERMINAL_TIMEOUT).await;
+        if attached.load(std::sync::atomic::Ordering::Acquire) {
+            std::future::pending::<()>().await;
+        } else {
+            warn!(
+                target: "terminal",
+                agent_uuid = %agent_uuid,
+                terminal_id = %terminal_id,
+                "Terminal session unclaimed after 60s, closing"
+            );
+        }
+    };
+
     tokio::select! {
         biased;
         _ = &mut recv_task => {},
         _ = &mut send_task => {},
+        () = unclaimed_timeout => {},
     }
     // 主动 abort 另一个仍可能挂起的任务，确保无悬挂 task
     recv_task.abort();
@@ -393,6 +441,9 @@ async fn handle_user(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(slots) = sessions.get_mut(&session_key) {
             if let Some(rx) = slots.rx_from_agent.take() {
+                slots
+                    .attached
+                    .store(true, std::sync::atomic::Ordering::Release);
                 SlotResult::Got(slots.tx_to_agent.clone(), rx)
             } else {
                 SlotResult::AlreadyAttached

@@ -1,6 +1,6 @@
 //! `task_delete` RPC 方法：按条件删除任务记录
 
-use super::escape_like_pattern;
+use super::query::{ALL_TASK_TYPES, sqlite_task_type_condition};
 use crate::types::query::TaskQueryCondition;
 use jsonrpsee::core::RpcResult;
 use ng_core::error::NodegetError;
@@ -9,7 +9,7 @@ use ng_core::permission::token_auth::TokenOrAuth;
 use ng_core::utils::MAX_QUERY_LIMIT;
 use ng_db::entity::task;
 use ng_db::rpc::RpcHelper;
-use sea_orm::sea_query::{Alias, BinOper, Expr, LikeExpr};
+use sea_orm::sea_query::{BinOper, Expr};
 use sea_orm::{
     ColumnTrait, DbBackend, EntityTrait, ExprTrait, Order, QueryFilter, QueryOrder, QuerySelect,
 };
@@ -40,23 +40,6 @@ pub async fn delete(
         let token_or_auth = TokenOrAuth::from_full_token(&token)
             .map_err(|e| NodegetError::ParseError(format!("Failed to parse token: {e}")))?;
 
-        // 任务类型白名单：必须与 `TaskEventType::task_name()`（types/mod.rs）逐项对齐，
-        // 否则未指定 Type 条件时枚举鉴权会漏掉某个类型。
-        let all_task_types = [
-            "ping",
-            "tcp_ping",
-            "http_ping",
-            "http_request",
-            "web_shell",
-            "execute",
-            "read_config",
-            "edit_config",
-            "ip",
-            "version",
-            "dns",
-            "self_update",
-        ];
-
         let mut scopes = Vec::new();
         let mut has_uuid_condition = false;
         for cond in &conditions {
@@ -72,14 +55,19 @@ pub async fn delete(
         let mut requested_types = Vec::new();
         for cond in &conditions {
             if let TaskQueryCondition::Type(t) = cond {
+                if !ALL_TASK_TYPES.contains(&t.as_str()) {
+                    return Err(
+                        NodegetError::InvalidInput(format!("Unknown task type: {t}")).into(),
+                    );
+                }
                 requested_types.push(t.clone());
             }
         }
 
         let permissions: Vec<Permission> = if requested_types.is_empty() {
-            all_task_types
+            ALL_TASK_TYPES
                 .iter()
-                .map(|t| Permission::Task(Task::Delete(t.to_string())))
+                .map(|t| Permission::Task(Task::Delete((*t).to_string())))
                 .collect()
         } else {
             requested_types
@@ -168,19 +156,9 @@ pub async fn delete(
                                 .binary(BinOper::Custom("?"), type_key),
                         );
                     } else {
-                        let escaped_key = escape_like_pattern(&type_key);
-                        let pattern = format!("%\"{escaped_key}\":%");
-                        let like_expr = LikeExpr::new(pattern).escape('\\');
-                        select_query = select_query.filter(
-                            Expr::col(task::Column::TaskEventType)
-                                .cast_as(Alias::new("text"))
-                                .like(like_expr.clone()),
-                        );
-                        delete_query = delete_query.filter(
-                            Expr::col(task::Column::TaskEventType)
-                                .cast_as(Alias::new("text"))
-                                .like(like_expr),
-                        );
+                        let cond_expr = sqlite_task_type_condition(&type_key);
+                        select_query = select_query.filter(cond_expr.clone());
+                        delete_query = delete_query.filter(cond_expr);
                     }
                 }
                 TaskQueryCondition::CronSource(cron_source) => {

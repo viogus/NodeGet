@@ -8,13 +8,12 @@ name: nodeget-timescale
 #
 # 可调参数（均可不设）：不设任何 NODEGET_TIMESCALE_* 时使用内置默认策略
 # （chunk=6 小时 / compress=12 小时 / retention 不启用），只要数据库是 timescaledb 即生效。
-# 环境变量以【天】为单位，需要覆盖默认值时：
-#   NODEGET_TIMESCALE_CHUNK_INTERVAL_DAYS = 1    # hypertable 分块间隔（天）
-#   NODEGET_TIMESCALE_COMPRESS_AFTER_DAYS = 7    # chunk 结束满该天数后启用压缩
-#   NODEGET_TIMESCALE_RETENTION_DAYS = 0         # 超过该天数的数据自动删除；0 = 不启用（默认，避免误删历史）
+# 需要覆盖默认值时可按需单独设置任一环境变量（未设置的键继续沿用内置默认值）：
+#   NODEGET_TIMESCALE_CHUNK_INTERVAL_HOURS = 6    # hypertable 分块间隔（小时，推荐）
+#   NODEGET_TIMESCALE_COMPRESS_AFTER_HOURS = 12   # chunk 结束满该小时数后启用压缩（推荐）
+#   NODEGET_TIMESCALE_RETENTION_DAYS = 0          # 超过该天数的数据自动删除；0 = 不启用（默认，避免误删历史）
 # 注意：环境变量仅在容器首次启动生成 config.toml 时写入（见 docker/entrypoint.sh）；
-#       若已挂载自定义 config.toml，请直接在其中配置 [database.timescale] 段，并用小时级键
-#       覆盖默认值（chunk_interval_hours = 6 / compress_after_hours = 12，优先于天级旧键）。
+#       若已挂载自定义 config.toml，请直接在其中配置 [database.timescale] 段。
 
 services:
   timescaledb:
@@ -33,18 +32,15 @@ services:
       retries: 20
 
   nodeget:
-    image: genshinmc/nodeget:latest
+    image: viogus/nodeget:latest
     restart: unless-stopped
     depends_on:
       timescaledb:
         condition: service_healthy
     environment:
       NODEGET_DATABASE_URL: postgres://nodeget:nodeget@timescaledb:5432/nodeget
-      # 可选：覆盖 timescale 默认策略（不设则用内置默认 chunk=6 小时 / compress=12 小时 / retention=0）。
-      # 注意这些环境变量以【天】为单位；需要小时级粒度请改用挂载的 config.toml。
-      # 示例——显式启用 30 天自动清理：
-      # NODEGET_TIMESCALE_CHUNK_INTERVAL_DAYS: "1"
-      # NODEGET_TIMESCALE_COMPRESS_AFTER_DAYS: "7"
+      # 可选：按需覆盖 timescale 默认策略（不设则用内置默认 chunk=6 小时 / compress=12 小时 / retention=0）。
+      # 示例——保留 6h/12h 默认分块与压缩，仅开启 30 天自动清理：
       # NODEGET_TIMESCALE_RETENTION_DAYS: "30"
     ports:
       - "2211:2211"

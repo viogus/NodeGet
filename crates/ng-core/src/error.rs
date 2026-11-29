@@ -335,6 +335,7 @@ mod tests {
             NodegetError::PermissionDenied("".into()).error_code(),
             NodegetError::DatabaseError("".into()).error_code(),
             NodegetError::AgentConnectionError("".into()).error_code(),
+            NodegetError::AgentOffline("".into()).error_code(),
             NodegetError::NotFound("".into()).error_code(),
             NodegetError::UuidNotFound("".into()).error_code(),
             NodegetError::ConfigNotFound("".into()).error_code(),

@@ -74,8 +74,8 @@ NodeGet/
 
 ## Architecture
 
-**Communication**: WebSocket + JSON-RPC 2.0. Server exposes HTTP at `/` and `/nodeget/rpc`. Agent connects as WebSocket
-client. Custom jsonrpsee fork (`infinitefield/jsonrpsee`) uses `_` as namespace separator (not `.`).
+**Communication**: WebSocket + JSON-RPC 2.0. Server exposes HTTP at `/` and `/nodeget/rpc` (plus `/terminal`). Agent connects as WebSocket
+client. Custom jsonrpsee fork (`viogus/jsonrpsee`) uses `_` as namespace separator (not `.`) and optionally drops inbound-silent WebSocket sessions via `NODEGET_INBOUND_IDLE_SECS` (`0` or unset = disabled).
 
 **Database**: PostgreSQL or SQLite via SeaORM. Global singleton via
 `ng_db::get_db() -> Option<&'static DatabaseConnection>`. SQLite auto-enables WAL mode.

@@ -588,10 +588,7 @@ mod tests {
     #[test]
     fn all_offline_like_pattern_matches_written_message() {
         let pattern = super::all_offline_like_pattern();
-        assert_eq!(
-            pattern,
-            format!("{}%", super::ALL_OFFLINE_MESSAGE_PREFIX)
-        );
+        assert_eq!(pattern, format!("{}%", super::ALL_OFFLINE_MESSAGE_PREFIX));
         // 真正写入的消息（见 all-offline 分支）必须以该前缀开头
         let prefix = super::ALL_OFFLINE_MESSAGE_PREFIX;
         let written = format!("{prefix}（3 个），本次未下发；请检查…");
@@ -600,7 +597,7 @@ mod tests {
             "写入的消息必须命中节流模式，否则每次都写一行"
         );
         // 其它失败原因不应命中
-        assert!(!format!("任务下发失败，Agent：[a]").starts_with(prefix));
+        assert!(!"任务下发失败，Agent：[a]".starts_with(prefix));
     }
 
     /// 默认值必须是聚合成功行，否则线上会退回逐 Agent 写成功行。

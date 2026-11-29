@@ -3,6 +3,7 @@
 //! 包含 Agent 和 Server 的配置定义，以及 UUID 自动生成（`auto_gen`）的处理工具。
 
 use serde::{Deserialize, Deserializer};
+use std::path::Path;
 use uuid::Uuid;
 
 // 服务器配置模块
@@ -10,6 +11,53 @@ pub mod server;
 
 // Agent 配置模块
 pub mod agent;
+
+/// 原子写入配置文件并保留目标文件原有权限（Unix 下新文件默认 `0600`）。
+///
+/// 先将内容写入同目录临时文件（Unix 下以 `0600` 创建，再按原文件权限覆盖），
+/// `sync_all` 刷盘后 `rename` 覆盖目标文件；任一步骤失败均尝试清理临时文件。
+///
+/// # Errors
+///
+/// 当临时文件创建、写入、权限设置或原子重命名失败时返回 `io::Error`。
+pub async fn write_config_atomically(
+    target: &Path,
+    temp: &Path,
+    content: &str,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let existing_perms = tokio::fs::metadata(target)
+        .await
+        .ok()
+        .map(|m| m.permissions());
+
+    let write_res: std::io::Result<()> = async {
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(temp).await?;
+        file.write_all(content.as_bytes()).await?;
+        file.sync_all().await?;
+        drop(file);
+
+        if let Some(perms) = existing_perms {
+            tokio::fs::set_permissions(temp, perms).await?;
+        }
+        tokio::fs::rename(temp, target).await?;
+        Ok(())
+    }
+    .await;
+
+    if write_res.is_err() {
+        let _ = tokio::fs::remove_file(temp).await;
+    }
+
+    write_res
+}
 
 /// 自定义 UUID 反序列化函数。
 ///

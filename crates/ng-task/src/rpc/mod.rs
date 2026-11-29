@@ -329,35 +329,50 @@ impl RpcServer for TaskRpcImpl {
         drop(_guard);
         let forward_span = span.clone();
 
-        // 消息转发协程：将 mpsc 接收到的 TaskEvent 序列化后推送到 WebSocket
-        tokio::spawn(async move {
-            while let Some(msg) = rx.recv().await {
-                let json_str = match serde_json::to_string(&msg) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::error!(target: "task", error = %e, "failed to serialize task event");
+        // 消息转发协程：将 mpsc 接收到的 TaskEvent 序列化后推送到 WebSocket。
+        // 必须同时监听 `sink.closed()`：因为 `TaskManager::peers` 持有 `tx` 克隆，
+        // 若只 `rx.recv().await`，Agent 断连后 `rx` 不会关闭，导致 `is_connected`
+        // 持续误判在线并吞掉重连窗口内的首条任务。
+        tokio::spawn(
+            async move {
+                loop {
+                    let msg = tokio::select! {
+                        biased;
+                        () = sink.closed() => break,
+                        item = rx.recv() => match item {
+                            Some(msg) => msg,
+                            None => break,
+                        },
+                    };
+
+                    let json_str = match serde_json::to_string(&msg) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::error!(target: "task", error = %e, "failed to serialize task event");
+                            break;
+                        }
+                    };
+
+                    let Ok(raw_value) = JsonRawValue::from_string(json_str) else {
+                        tracing::error!(target: "task", "failed to create JsonRawValue");
+                        break;
+                    };
+
+                    let sub_msg = SubscriptionMessage::from(raw_value);
+
+                    if sink.send(sub_msg).await.is_err() {
                         break;
                     }
-                };
-
-                let Ok(raw_value) = JsonRawValue::from_string(json_str) else {
-                    tracing::error!(target: "task", "failed to create JsonRawValue");
-                    break;
-                };
-
-                let sub_msg = SubscriptionMessage::from(raw_value);
-
-                if sink.send(sub_msg).await.is_err() {
-                    break;
                 }
-            }
 
-            // 客户端断连或序列化失败，清理会话
-            manager_clone
-                .remove_session(&uuid_clone, &reg_id_clone)
-                .await;
-            tracing::info!(target: "task", uuid = %uuid_clone, reg_id = %reg_id_clone, "client disconnected, session removed");
-        }.instrument(forward_span));
+                // 客户端断连或序列化失败，清理会话
+                manager_clone
+                    .remove_session(&uuid_clone, &reg_id_clone)
+                    .await;
+                tracing::info!(target: "task", uuid = %uuid_clone, reg_id = %reg_id_clone, "client disconnected, session removed");
+            }
+            .instrument(forward_span),
+        );
 
         Ok(())
     }

@@ -28,10 +28,47 @@ pub(crate) const JS_RT_MEMORY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 
 /// `max_run_time` 的应用层默认值（ms）。见 `js_worker.max_run_time`，NULL 时兜底。
 pub const DEFAULT_MAX_RUN_TIME_MS: u64 = 30_000;
-/// `max_stack_size` 的应用层默认值（bytes）。QuickJS 本身默认 256 KiB，我们提到 1 MiB。
+/// `max_run_time` 的硬性安全上限（ms，10 分钟），防止异常大值永久钉死 CPU 核心。
+pub const MAX_ALLOWED_RUN_TIME_MS: u64 = 600_000;
+/// `max_stack_size` 的应用层默认值（bytes）。`QuickJS` 本身默认 256 KiB，我们提到 1 MiB。
 pub const DEFAULT_MAX_STACK_SIZE_BYTES: usize = 1024 * 1024;
+/// `max_stack_size` 的硬性安全上限（1.5 MiB）。
+///
+/// Tokio `spawn_blocking` 线程栈固定为 2 MiB，且 Rust/`QuickJS` 宿主栈帧已占用部分空间；
+/// 若允许 `max_stack_size >= 2 MiB`，深度递归会在触发 `QuickJS` 栈检查前直接撞穿 OS 栈保护页导致整进程 `SIGSEGV`。
+pub const MAX_ALLOWED_STACK_SIZE_BYTES: usize = 1536 * 1024;
 /// `max_heap_size` 的应用层默认值（bytes）。与历史常量 `JS_RT_MEMORY_LIMIT_BYTES` 一致。
 pub const DEFAULT_MAX_HEAP_SIZE_BYTES: usize = JS_RT_MEMORY_LIMIT_BYTES;
+/// `max_heap_size` 的硬性安全上限（bytes，256 MiB），防止单个脚本把整机内存耗尽。
+pub const MAX_ALLOWED_HEAP_SIZE_BYTES: usize = 256 * 1024 * 1024;
+
+thread_local! {
+    /// 当前 Worker 线程上的权威 `inlineCall` 递归深度（由 Rust 侧维护，绝不信任 JS 入参）。
+    static CURRENT_INLINE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// 读取当前 Worker 线程的权威 `inlineCall` 深度。
+#[must_use]
+pub(crate) fn current_inline_depth() -> u32 {
+    CURRENT_INLINE_DEPTH.with(std::cell::Cell::get)
+}
+
+/// RAII 守卫：进入执行时写入当前线程的权威 `inlineCall` 深度，退出时恢复原值。
+pub(crate) struct InlineDepthScope(u32);
+
+/// 设置当前线程的权威 `inlineCall` 深度并返回守卫。
+#[must_use]
+pub(crate) fn enter_inline_depth(depth: u32) -> InlineDepthScope {
+    let prev = CURRENT_INLINE_DEPTH.with(|cell| cell.replace(depth));
+    InlineDepthScope(prev)
+}
+
+impl Drop for InlineDepthScope {
+    fn drop(&mut self) {
+        let prev = self.0;
+        CURRENT_INLINE_DEPTH.with(|cell| cell.set(prev));
+    }
+}
 
 /// I/O drain 窗口（ms）。一次性 Runtime 的 current-thread 在 `block_on` 返回后
 /// 不再被轮询，此窗口让 hyper 连接 task 处理关闭信号，防止 TCP 停留在 `CLOSE_WAIT`。
@@ -73,9 +110,12 @@ impl RuntimeLimits {
             }
         }
         Self {
-            max_run_time_ms: pos_u64(max_run_time_ms, DEFAULT_MAX_RUN_TIME_MS),
-            max_stack_size_bytes: pos_usize(max_stack_size_bytes, DEFAULT_MAX_STACK_SIZE_BYTES),
-            max_heap_size_bytes: pos_usize(max_heap_size_bytes, DEFAULT_MAX_HEAP_SIZE_BYTES),
+            max_run_time_ms: pos_u64(max_run_time_ms, DEFAULT_MAX_RUN_TIME_MS)
+                .min(MAX_ALLOWED_RUN_TIME_MS),
+            max_stack_size_bytes: pos_usize(max_stack_size_bytes, DEFAULT_MAX_STACK_SIZE_BYTES)
+                .min(MAX_ALLOWED_STACK_SIZE_BYTES),
+            max_heap_size_bytes: pos_usize(max_heap_size_bytes, DEFAULT_MAX_HEAP_SIZE_BYTES)
+                .min(MAX_ALLOWED_HEAP_SIZE_BYTES),
         }
     }
 
@@ -441,11 +481,18 @@ globalThis.db = {
         return resp.result;
     },
 };
-// fetch 使用追踪：包装原生 fetch，记录是否被调用，用于条件性 I/O drain
+// fetch 使用追踪与本机回环调用审计：包装原生 fetch，记录是否被调用，并对访问回环地址的调用记入 js_audit
 const __nodeget_orig_fetch = globalThis.fetch;
 if (__nodeget_orig_fetch) {
     globalThis.fetch = function(...args) {
         globalThis.__nodeget_fetch_used = true;
+        try {
+            const first = args[0];
+            const rawUrl = typeof first === "string"
+                ? first
+                : (first && typeof first.url === "string" ? first.url : String(first ?? ""));
+            globalThis.__nodeget_audit_fetch(rawUrl);
+        } catch (_) {}
         return __nodeget_orig_fetch.apply(this, args);
     };
 }
@@ -509,10 +556,30 @@ pub(crate) fn init_js_runtime_globals(ctx: &Ctx<'_>) -> Result<(), Error> {
     global.set("randomUUID", Func::from(|| Uuid::new_v4().to_string()))?;
     // 桥接 JS Worker 日志到 Rust tracing
     global.set("__nodeget_log", Func::from(js_log_emit))?;
+    // 审计脚本通过 fetch() 访问本机回环地址（防止借 HTTP RPC 绕开 js_nodeget 审计漏斗）
+    global.set("__nodeget_audit_fetch", Func::from(js_audit_fetch))?;
     // Wrap raw functions to return parsed JS objects instead of JSON strings
     // JS 代码已提取到 GLOBALS_JS 静态常量，避免每次内联大段字符串
     ctx.eval::<(), _>(GLOBALS_JS)?;
     Ok(())
+}
+
+/// 检测 `fetch()` 目标是否指向本机回环地址，若是则记入 `js_audit`（防止绕开 `nodeget()` 漏斗静默调 RPC）。
+#[allow(clippy::needless_pass_by_value)]
+fn js_audit_fetch(raw_url: String) {
+    let is_loopback = url::Url::parse(&raw_url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| {
+            matches!(
+                host.as_str(),
+                "localhost" | "127.0.0.1" | "0.0.0.0" | "[::1]" | "::1"
+            ) || host.starts_with("127.")
+        });
+    if is_loopback {
+        crate::js_audit::ensure_flusher();
+        crate::js_audit::record(None, "fetch_loopback");
+    }
 }
 
 /// 从 JS 上下文提取异常信息，组装包含名称、消息和堆栈的可读字符串。
@@ -898,9 +965,9 @@ pub fn js_runner(
     limits: RuntimeLimits,
 ) -> Result<Value, Error> {
     debug!(target: "js_runtime", run_type = ?run_type, has_inline_caller = inline_caller.is_some(), max_run_time_ms = limits.max_run_time_ms, max_stack_size_bytes = limits.max_stack_size_bytes, max_heap_size_bytes = limits.max_heap_size_bytes, "executing JS runner");
-    // 审计归属作用域覆盖整次执行（模块求值 → 调用 → 收尾 drain），Drop 时清除；
-    // 手工 set/clear 会漏掉 `?` 提前返回与超时路径。
+    // 审计归属与内联深度作用域覆盖整次执行（模块求值 → 调用 → 收尾 drain），Drop 时清除
     let _audit_scope = crate::js_audit::enter_worker(current_script_name.as_deref());
+    let _depth_scope = enter_inline_depth(inline_depth);
     let host_rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1056,6 +1123,7 @@ pub fn js_runner_source_mode(
 ) -> Result<Value, Error> {
     debug!(target: "js_runtime", script_name = %script_name, run_type = ?run_type, max_run_time_ms = limits.max_run_time_ms, "executing JS runner in source mode");
     let _audit_scope = crate::js_audit::enter_worker(Some(script_name));
+    let _depth_scope = enter_inline_depth(0);
     let host_rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

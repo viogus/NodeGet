@@ -201,6 +201,7 @@ pub async fn run(config: &ServerConfig, stop_signal: &mut StopSignal) -> ServeEx
                 }
                 if let Some(cache) = StaticCache::global()
                     && let Some(model) = cache.get_http_root()
+                    && model.enable
                 {
                     let path = req.uri().path().to_owned();
                     let method = req.method().clone();
@@ -265,8 +266,8 @@ pub async fn run(config: &ServerConfig, stop_signal: &mut StopSignal) -> ServeEx
         let tls_config = build_http1_only_tls_config(cert_path, key_path)
             .await
             .unwrap_or_else(|e| panic!("Failed to load TLS config: {e}"));
-        let serve_future =
-            axum_server::bind_rustls(addr, tls_config).serve(app.into_make_service());
+        let serve_future = axum_server::bind_rustls(addr, tls_config)
+            .serve(app.into_make_service_with_connect_info::<SocketAddr>());
         tokio::pin!(serve_future);
 
         // biased：停止信号优先于热重载，热重载优先于服务自己停止
@@ -368,6 +369,7 @@ fn log_serve_stopped(result: std::io::Result<()>) {
 pub async fn flush_pending_data() {
     ng_monitoring::monitoring_buffer::flush_and_shutdown().await;
     ng_monitoring::traffic_stats::TrafficStats::flush_and_shutdown().await;
+    crate::fork_ext::flush_pending().await;
 }
 
 /// 停止数据库注册处的后台清理任务（最多等待 5 秒）
@@ -882,6 +884,9 @@ fn guess_mime_type(path: &std::path::Path) -> &'static str {
     }
 }
 
+/// 根路径静态文件内存整读上限（64 MiB），避免超大文件一次性读入内存导致 OOM
+const MAX_ROOT_STATIC_FILE_SIZE: u64 = 64 * 1024 * 1024;
+
 /// 提供静态文件服务
 ///
 /// - `sub_path`：静态文件桶的子路径
@@ -943,6 +948,18 @@ async fn serve_static_file(
         }
     };
 
+    if !metadata.is_file() {
+        return build_static_error(StatusCode::NOT_FOUND, "File not found", cors);
+    }
+
+    if metadata.len() > MAX_ROOT_STATIC_FILE_SIZE {
+        return build_static_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Static file exceeds maximum size limit",
+            cors,
+        );
+    }
+
     // ETag = 修改时间(秒) + 字节数，弱验证器。
     let mtime_secs = metadata
         .modified()
@@ -962,7 +979,8 @@ async fn serve_static_file(
     }) {
         let mut builder = axum::http::Response::builder()
             .status(StatusCode::NOT_MODIFIED)
-            .header(axum::http::header::ETAG, etag.as_str());
+            .header(axum::http::header::ETAG, etag.as_str())
+            .header(axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff");
         if cors {
             builder = builder.header(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
         }
@@ -971,24 +989,25 @@ async fn serve_static_file(
             .expect("Failed to build 304 response");
     }
 
-    let Ok(data) = tokio::fs::read(&resolved).await else {
-        return build_static_error(StatusCode::NOT_FOUND, "File not found", cors);
-    };
-
     let content_type = guess_mime_type(&resolved);
     let mut builder = axum::http::Response::builder()
         .status(StatusCode::OK)
         .header(axum::http::header::CONTENT_TYPE, content_type)
-        .header(axum::http::header::ETAG, etag.as_str());
+        .header(axum::http::header::CONTENT_LENGTH, metadata.len())
+        .header(axum::http::header::ETAG, etag.as_str())
+        .header(axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff");
 
     if cors {
         builder = builder.header(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
     }
 
-    // HEAD 请求不返回 body
+    // HEAD 请求不读盘、不返回 body
     let body = if method == axum::http::Method::HEAD {
         jsonrpsee::server::HttpBody::default()
     } else {
+        let Ok(data) = tokio::fs::read(&resolved).await else {
+            return build_static_error(StatusCode::NOT_FOUND, "File not found", cors);
+        };
         jsonrpsee::server::HttpBody::from(data)
     };
 

@@ -133,9 +133,9 @@ pub async fn resolve_conditions(
     Ok(resolved)
 }
 
-/// 将 `ResolvedCondition` 列表应用到 SeaORM 查询（见 REVIEW M14）。
+/// 将 `ResolvedCondition` 列表应用到 `SeaORM` 查询（见 REVIEW M14）。
 ///
-/// 此前 delete_static / delete_dynamic / delete_dynamic_summary 各自内联一份
+/// 此前 `delete_static` / `delete_dynamic` / `delete_dynamic_summary` 各自内联一份
 /// 7-arm `match`（仅 Column 不同），近 42 个重复 arm。本泛型 helper 统一逻辑，
 /// 调用方传入对应 Entity 的 `UuidId` / `Timestamp` / `StorageTime` 三列。
 ///

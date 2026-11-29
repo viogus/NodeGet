@@ -48,7 +48,7 @@ glibc/Debian 的完整镜像；Alpine 社区包（`postgresql-timescaledb`）用
 
 > 也见仓库 `docker/docker-compose.timescale.yml` 与 HostKit `scripts/nodeget-timescale.docker-compose.yml` 模板。
 
-以本仓库（viogus fork）发布链为例 —— NodeGet 镜像 `ghcr.io/viogus/nodeget-server:latest`，
+以本仓库（viogus fork）发布链为例 —— NodeGet 镜像 `viogus/nodeget:latest`（Docker Hub），
 数据库镜像二选一：
 
 ```yaml
@@ -77,7 +77,7 @@ services:
       retries: 5
 
   nodeget:
-    image: ghcr.io/viogus/nodeget-server:latest
+    image: viogus/nodeget:latest
     container_name: nodeget
     restart: always
     network_mode: "host"
@@ -232,8 +232,8 @@ SELECT count(*) FILTER (WHERE is_compressed) AS compressed_chunks
 FROM timescaledb_information.chunks
 WHERE hypertable_name = 'dynamic_monitoring';
 
--- 磁盘占用是否随时间有上界（重点看 retention 是否在删）
-SELECT pg_size_pretty(pg_total_relation_size('dynamic_monitoring'));
+-- 磁盘占用是否随时间有上界（重点看 retention 是否在删；hypertable 必须用 hypertable_size）
+SELECT pg_size_pretty(hypertable_size('dynamic_monitoring'));
 ```
 
 策略参数（`chunk_interval_hours` / `compress_after_hours` / `retention_days`，以及已废弃的天级旧键）修改后**重启 NodeGet 即生效**（每次启动按配置重新注册策略）。`chunk_interval_hours` 只影响新建的 hypertable；已存在的表可用

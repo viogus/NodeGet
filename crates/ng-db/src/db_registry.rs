@@ -44,8 +44,8 @@ struct TrackedConnection {
 /// 维护所有用户通过 RPC 创建的 `SQLite` 数据库连接，提供 CRUD 和过期清理。
 /// 全局唯一实例，通过 `init` / `global` 访问。
 pub struct DbRegistryManager {
-    /// `SQLite` 数据库文件存放目录路径
-    db_path: String,
+    /// `SQLite` 数据库文件存放目录路径（支持热重载更新）
+    db_path: RwLock<String>,
     /// 数据库名称 → 连接的映射，RwLock 保护并发读写
     pools: RwLock<HashMap<String, Arc<TrackedConnection>>>,
     /// 清理循环取消标志，`shutdown` 时设为 true
@@ -55,10 +55,10 @@ pub struct DbRegistryManager {
     /// 清理循环的 `JoinHandle`，`shutdown` 时用于等待退出
     cleanup_handle: Mutex<Option<JoinHandle<()>>>,
     /// 连接创建/重命名操作序列锁（见 REVIEW L13）。
-    /// 由 `db.create` 与 `db.update` 调用方持有，覆盖 create_conn / rename + registry-update
-    /// 序列，防止并发 db.update 与 db.create 的 create_conn 交错导致 pool 缺条目或文件
-    /// 重命名竞态。用 tokio::sync::Mutex（非 std），因该锁需跨多个 await 持有。
-    /// 注意：锁在调用方持有而非 create_conn 内部，避免 db.update 持锁后调用 create_conn
+    /// 由 `db.create` 与 `db.update` 调用方持有，覆盖 `create_conn` / rename + registry-update
+    /// 序列，防止并发 `db.update` 与 `db.create` 的 `create_conn` 交错导致 pool 缺条目或文件
+    /// 重命名竞态。用 `tokio::sync::Mutex`（非 `std`），因该锁需跨多个 await 持有。
+    /// 注意：锁在调用方持有而非 `create_conn` 内部，避免 `db.update` 持锁后调用 `create_conn`
     /// 造成递归死锁。
     conn_op_lock: tokio::sync::Mutex<()>,
 }
@@ -89,30 +89,48 @@ impl DbRegistryManager {
     /// 内部 `Mutex` 即便被 poison 也通过 `into_inner` 恢复，不会 panic。
     #[allow(clippy::unused_async)]
     pub async fn init(db_path: String) -> Arc<Self> {
-        static INIT: std::sync::Once = std::sync::Once::new();
-        INIT.call_once(|| {
-            let mgr_inner = Arc::new(Self {
-                db_path,
+        let mgr = MGR.get_or_init(|| {
+            Arc::new(Self {
+                db_path: RwLock::new(db_path.clone()),
                 pools: RwLock::new(HashMap::new()),
                 cancelled: AtomicBool::new(false),
                 cancel_notify: Notify::new(),
                 cleanup_handle: Mutex::new(None),
                 conn_op_lock: tokio::sync::Mutex::new(()),
-            });
-            let mgr_clone = Arc::clone(&mgr_inner);
+            })
+        });
+
+        let mut handle_guard = mgr
+            .cleanup_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if handle_guard.is_none() {
+            {
+                let mut path_guard = mgr
+                    .db_path
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *path_guard != db_path {
+                    mgr.pools
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear();
+                    *path_guard = db_path;
+                }
+            }
+            mgr.cancelled.store(false, Ordering::SeqCst);
+            let mgr_clone = Arc::clone(mgr);
             let handle = tokio::spawn(async move {
                 if let Err(e) = mgr_clone.seed_from_dbreg().await {
                     warn!(target: "db", error = %e, "Failed to seed db_registry from persisted state");
                 }
                 mgr_clone.start_cleanup_loop().await;
             });
-            *mgr_inner.cleanup_handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
-            let _ = MGR.set(mgr_inner);
-        });
-        Arc::clone(
-            MGR.get()
-                .expect("DbRegistryManager just set but get() returned None"),
-        )
+            *handle_guard = Some(handle);
+        }
+        drop(handle_guard);
+
+        Arc::clone(mgr)
     }
 
     /// 获取全局单例引用，初始化前调用返回 `None`
@@ -122,9 +140,9 @@ impl DbRegistryManager {
 
     /// 获取连接创建/重命名操作序列锁（见 REVIEW L13）。
     ///
-    /// `db.create` 与 `db.update` 调用方在 create_conn / rename + registry-update 序列期间
+    /// `db.create` 与 `db.update` 调用方在 `create_conn` / rename + registry-update 序列期间
     /// 持有该 guard，防止并发操作交错导致 pool 缺条目或文件重命名竞态。
-    /// guard 可跨 await 持有（tokio::sync::Mutex）。
+    /// guard 可跨 await 持有（`tokio::sync::Mutex`）。
     pub async fn lock_conn_op(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.conn_op_lock.lock().await
     }
@@ -138,7 +156,12 @@ impl DbRegistryManager {
     async fn seed_from_dbreg(&self) -> anyhow::Result<()> {
         let main_db = get_main_db()?;
         let entries = dbreg_entity::Entity::find().all(main_db).await?;
-        let db_base = self.db_path.trim_end_matches('/');
+        let db_base = self
+            .db_path
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .trim_end_matches('/')
+            .to_owned();
         // 锁外构建连接（磁盘 I/O），避免写锁阻塞所有池访问
         let mut built: Vec<(String, Arc<TrackedConnection>)> = Vec::with_capacity(entries.len());
         for entry in entries {
@@ -274,7 +297,13 @@ impl DbRegistryManager {
     /// - `name` — 数据库名称
     /// - 返回值：格式为 `{db_path}/{name}.db` 的绝对路径字符串
     pub fn get_db_path(&self, name: &str) -> String {
-        format!("{}/{}.db", self.db_path.trim_end_matches('/'), name)
+        let base = self
+            .db_path
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .trim_end_matches('/')
+            .to_owned();
+        format!("{base}/{name}.db")
     }
 
     /// 轻量级连接存在性检查，避免克隆 `DatabaseConnection`
@@ -323,11 +352,13 @@ impl DbRegistryManager {
         name: &str,
         max_lifetime_ms: Option<i64>,
     ) -> anyhow::Result<DatabaseConnection> {
-        let db_url = format!(
-            "sqlite://{}/{}.db?mode=rwc",
-            self.db_path.trim_end_matches('/'),
-            name
-        );
+        let base = self
+            .db_path
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .trim_end_matches('/')
+            .to_owned();
+        let db_url = format!("sqlite://{base}/{name}.db?mode=rwc");
         let conn = Database::connect(&db_url).await?;
         if conn.get_database_backend() == sea_orm::DatabaseBackend::Sqlite {
             // auto_vacuum 必须在库为空（建库阶段）设置才生效，老库会被忽略。

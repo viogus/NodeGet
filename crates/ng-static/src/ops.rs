@@ -1071,7 +1071,7 @@ mod tests {
         // Need >512 chars. Use 128-char segments (max allowed by validate_name) to exceed total limit.
         let segment = "a".repeat(128);
         // 5 segments of 128 chars + 4 separators = 640 + 4 = 644 chars
-        let long_path = vec![segment.as_str(); 5].join("/");
+        let long_path = [segment.as_str(); 5].join("/");
         assert!(long_path.len() > 512);
         let result = validate_sub_path(&long_path);
         assert!(result.is_err());

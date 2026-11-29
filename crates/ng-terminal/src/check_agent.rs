@@ -33,8 +33,15 @@ pub async fn check_agent(
     agent_uuid: String,
     task_token: String,
     task_id: u64,
+    terminal_id: Uuid,
 ) -> anyhow::Result<bool> {
-    trace!(target: "terminal", agent_uuid = %agent_uuid, task_id = task_id, "checking agent terminal authorization");
+    trace!(
+        target: "terminal",
+        agent_uuid = %agent_uuid,
+        task_id = task_id,
+        terminal_id = %terminal_id,
+        "checking agent terminal authorization"
+    );
     let agent_uuid = Uuid::parse_str(&agent_uuid)
         .map_err(|_| NodegetError::ParseError("Invalid Agent UUID format".to_owned()))?;
 
@@ -56,19 +63,34 @@ pub async fn check_agent(
         return Ok(false);
     };
 
-    // 解析任务类型，仅允许 WebShell 类型的任务使用 Terminal
+    // 解析任务类型，仅允许 WebShell 类型的任务使用 Terminal，且 terminal_id 必须与任务载荷一致
     let task_event_type: TaskEventType = serde_json::from_value(task_model.task_event_type)
         .map_err(|e| {
             NodegetError::SerializationError(format!("Failed to parse task_event_type: {e}"))
         })?;
 
-    if !matches!(task_event_type, TaskEventType::WebShell(_)) {
-        warn!(target: "terminal", "权限拒绝: 非 WebShell 任务尝试连接 Terminal, agent_uuid={agent_uuid}, task_id={task_id}");
-        return Err(NodegetError::PermissionDenied(
-            "Terminal connection is only allowed for WebShell tasks".to_owned(),
-        )
-        .into());
+    match task_event_type {
+        TaskEventType::WebShell(ws_task) if ws_task.terminal_id == terminal_id => Ok(true),
+        TaskEventType::WebShell(ws_task) => {
+            warn!(
+                target: "terminal",
+                expected_terminal_id = %ws_task.terminal_id,
+                got_terminal_id = %terminal_id,
+                agent_uuid = %agent_uuid,
+                task_id = task_id,
+                "权限拒绝: WebShell terminal_id 不匹配"
+            );
+            Err(NodegetError::PermissionDenied(
+                "Terminal ID does not match WebShell task".to_owned(),
+            )
+            .into())
+        }
+        _ => {
+            warn!(target: "terminal", "权限拒绝: 非 WebShell 任务尝试连接 Terminal, agent_uuid={agent_uuid}, task_id={task_id}");
+            Err(NodegetError::PermissionDenied(
+                "Terminal connection is only allowed for WebShell tasks".to_owned(),
+            )
+            .into())
+        }
     }
-
-    Ok(true)
 }

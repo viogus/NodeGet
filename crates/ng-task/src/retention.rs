@@ -50,12 +50,12 @@ use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter,
     QueryOrder, QuerySelect,
 };
 use tracing::{debug, error, warn};
-use uuid::Uuid;
 
 use ng_db::entity::{crontab_result, js_result, kv, monitoring_uuid, task};
 
@@ -282,41 +282,72 @@ pub async fn sweep_once(
         }
     }
 
-    // 2. 历史行：迁移前写入、created_at 为 NULL，用 id 安全边界回收
-    let max_id: Option<i64> = task::Entity::find()
-        .select_only()
-        .column(task::Column::Id)
-        .order_by_desc(task::Column::Id)
-        .limit(1)
-        .into_tuple()
-        .one(db)
-        .await?;
-    if let Some(max_id) = max_id {
-        let watermark = max_id.saturating_sub(legacy_id_margin);
-        let filter = Condition::all()
-            .add(task::Column::CreatedAt.is_null())
-            .add(task::Column::Id.lte(watermark));
-        let deleted = purge_isolated::<task::Entity>(
-            db,
-            task::Column::Id,
-            filter,
-            dry_run,
-            "task",
-            &mut report,
-        )
-        .await;
-        report.task_legacy = deleted;
+    // 2. 历史行：迁移前写入、created_at 为 NULL，按 id 安全边界回收。
+    //    必须遵守两项保守不变量：
+    //    (a) 仅当确实配置了 task 保留期（全局或至少一个活跃 Agent）时才清理历史行，
+    //        防止运维只配了 js_result/crontab_result 保留期却误删历史 task；
+    //    (b) 已完成的历史任务（`timestamp IS NOT NULL`）同时受保留期保护，不得误删仍在保留窗口内的结果。
+    let max_configured_task_limit = agents
+        .iter()
+        .filter(|a| !a.soft_delete)
+        .filter_map(|a| limit_for(&limits, &a.uuid.to_string(), "task"))
+        .chain(global_task)
+        .max();
+
+    if let Some(legacy_limit_ms) = max_configured_task_limit {
+        let has_null_created_at = task::Entity::find()
+            .select_only()
+            .column(task::Column::Id)
+            .filter(task::Column::CreatedAt.is_null())
+            .limit(1)
+            .into_tuple::<i64>()
+            .one(db)
+            .await?
+            .is_some();
+
+        if has_null_created_at {
+            let max_id: Option<i64> = task::Entity::find()
+                .select_only()
+                .column(task::Column::Id)
+                .order_by_desc(task::Column::Id)
+                .limit(1)
+                .into_tuple()
+                .one(db)
+                .await?;
+            if let Some(max_id) = max_id {
+                let watermark = max_id.saturating_sub(legacy_id_margin);
+                let legacy_cutoff = now_ms.saturating_sub(legacy_limit_ms);
+                let filter = Condition::all()
+                    .add(task::Column::CreatedAt.is_null())
+                    .add(task::Column::Id.lte(watermark))
+                    .add(
+                        Condition::any()
+                            .add(task::Column::Timestamp.is_null())
+                            .add(task::Column::Timestamp.lt(legacy_cutoff)),
+                    );
+                let deleted = purge_isolated::<task::Entity>(
+                    db,
+                    task::Column::Id,
+                    filter,
+                    dry_run,
+                    "task",
+                    &mut report,
+                )
+                .await;
+                report.task_legacy = deleted;
+            }
+        }
     }
 
-    // 3. 孤立行：uuid 已不在 monitoring_uuid 中（Agent 被硬删除），按全局保留期回收
-    if let Some(global_limit_ms) = global_task
-        && !agents.is_empty()
-    {
-        let uuids: Vec<Uuid> = agents.iter().map(|agent| agent.uuid).collect();
+    // 3. 孤立行：uuid 已不在 monitoring_uuid 中（含全部 Agent 均被硬删除的场景），按全局保留期回收。
+    //    用 NOT EXISTS 替代 `uuid NOT IN ($1..$N)`：零绑定参数，且 `monitoring_uuid` 为空时同样生效。
+    if let Some(global_limit_ms) = global_task {
         let filter = Condition::all()
             .add(task::Column::CreatedAt.is_not_null())
             .add(task::Column::CreatedAt.lt(now_ms.saturating_sub(global_limit_ms)))
-            .add(task::Column::Uuid.is_not_in(uuids));
+            .add(Expr::cust(
+                r#"NOT EXISTS (SELECT 1 FROM "monitoring_uuid" m WHERE m."uuid" = "task"."uuid")"#,
+            ));
         let deleted = purge_isolated::<task::Entity>(
             db,
             task::Column::Id,
@@ -363,7 +394,6 @@ pub async fn sweep_once(
         report.js_result = deleted;
     }
 
-
     Ok(report)
 }
 
@@ -398,48 +428,48 @@ pub fn spawn_worker(db: &'static DatabaseConnection, options: RetentionOptions) 
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .replace(tokio::spawn(async move {
-        #[cfg(test)]
-        let _alive = AliveGuard::new();
-        tokio::time::sleep(options.initial_delay).await;
-        loop {
-            match sweep_once(db, dry_run, options.legacy_id_margin).await {
-                Ok(report) if dry_run => warn!(
-                    target: "retention",
-                    dry_run = true,
-                    task_active = report.task_active,
-                    task_soft_deleted = report.task_soft_deleted,
-                    task_legacy = report.task_legacy,
-                    task_orphan = report.task_orphan,
-                    agents_without_limit = report.agents_without_limit,
-                    crontab_result = report.crontab_result,
-                    js_result = report.js_result,
-                    errors = report.errors,
-                    total = report.total(),
-                    "retention sweep (DRY-RUN) finished: these rows would be deleted"
-                ),
-                Ok(report) => warn!(
-                    target: "retention",
-                    dry_run = false,
-                    task_active = report.task_active,
-                    task_soft_deleted = report.task_soft_deleted,
-                    task_legacy = report.task_legacy,
-                    task_orphan = report.task_orphan,
-                    agents_without_limit = report.agents_without_limit,
-                    crontab_result = report.crontab_result,
-                    js_result = report.js_result,
-                    errors = report.errors,
-                    total = report.total(),
-                    "retention sweep finished: rows deleted"
-                ),
-                Err(e) => error!(
-                    target: "retention",
-                    error = %e,
-                    "retention sweep failed, will retry next interval"
-                ),
+            #[cfg(test)]
+            let _alive = AliveGuard::new();
+            tokio::time::sleep(options.initial_delay).await;
+            loop {
+                match sweep_once(db, dry_run, options.legacy_id_margin).await {
+                    Ok(report) if dry_run => warn!(
+                        target: "retention",
+                        dry_run = true,
+                        task_active = report.task_active,
+                        task_soft_deleted = report.task_soft_deleted,
+                        task_legacy = report.task_legacy,
+                        task_orphan = report.task_orphan,
+                        agents_without_limit = report.agents_without_limit,
+                        crontab_result = report.crontab_result,
+                        js_result = report.js_result,
+                        errors = report.errors,
+                        total = report.total(),
+                        "retention sweep (DRY-RUN) finished: these rows would be deleted"
+                    ),
+                    Ok(report) => warn!(
+                        target: "retention",
+                        dry_run = false,
+                        task_active = report.task_active,
+                        task_soft_deleted = report.task_soft_deleted,
+                        task_legacy = report.task_legacy,
+                        task_orphan = report.task_orphan,
+                        agents_without_limit = report.agents_without_limit,
+                        crontab_result = report.crontab_result,
+                        js_result = report.js_result,
+                        errors = report.errors,
+                        total = report.total(),
+                        "retention sweep finished: rows deleted"
+                    ),
+                    Err(e) => error!(
+                        target: "retention",
+                        error = %e,
+                        "retention sweep failed, will retry next interval"
+                    ),
+                }
+                tokio::time::sleep(options.interval).await;
             }
-            tokio::time::sleep(options.interval).await;
-        }
-    }));
+        }));
     if let Some(previous) = previous {
         // 句柄已在锁内被替换，这里安全地中止上一轮；旧循环的 next sleep 会被取消
         previous.abort();
@@ -564,6 +594,22 @@ where
     E: EntityTrait,
     E::Column: ColumnTrait + Copy,
 {
+    // 稳态快速路径：先做一次无 `ORDER BY pk` 的 `LIMIT 1` 存在性探测。
+    // 带 `ORDER BY id ASC LIMIT 500` 时，若匹配 0 行，规划器往往沿主键全表扫描；
+    // 去掉排序的 `LIMIT 1` 可直接命中时间索引左端叶子页（0 行时单页即返）。
+    let has_expired = E::find()
+        .select_only()
+        .column(pk)
+        .filter(filter.clone())
+        .limit(1)
+        .into_tuple::<i64>()
+        .one(db)
+        .await?
+        .is_some();
+    if !has_expired {
+        return Ok(0);
+    }
+
     let mut total: u64 = 0;
     let mut cursor: Option<i64> = None;
 
@@ -847,7 +893,11 @@ mod tests {
 
         let report = sweep_once(&db, false, 0).await.expect("real sweep");
         assert_eq!(report.task_legacy, 0);
-        assert_eq!(count::<task::Entity>(&db).await, 3, "下限内的 margin 不得删行");
+        assert_eq!(
+            count::<task::Entity>(&db).await,
+            3,
+            "下限内的 margin 不得删行"
+        );
     }
 
     /// margin 生效时的边界：1002 条 NULL 行、margin=0（被夹到 1000）只剩 id 1、2。
@@ -954,7 +1004,11 @@ mod tests {
         assert_eq!(report.task_soft_deleted, 1);
         let remaining = task::Entity::find().all(&db).await.expect("read remaining");
         assert_eq!(remaining.len(), 1);
-        assert!(remaining[0].created_at.is_some_and(|ts| ts > now - 5 * MINUTE_MS));
+        assert!(
+            remaining[0]
+                .created_at
+                .is_some_and(|ts| ts > now - 5 * MINUTE_MS)
+        );
     }
 
     /// 分块游标：超过 CHUNK_SIZE 时必须逐块删完，且 dry-run 计数一致。
@@ -976,10 +1030,7 @@ mod tests {
             .await
             .expect("dry-run sweep");
         assert_eq!(dry.task_active, expired, "dry-run 必须数满全部分块");
-        assert_eq!(
-            count::<task::Entity>(&db).await as u64,
-            expired + 1
-        );
+        assert_eq!(count::<task::Entity>(&db).await as u64, expired + 1);
 
         let real = sweep_once(&db, false, super::DEFAULT_LEGACY_ID_MARGIN)
             .await
@@ -1083,5 +1134,38 @@ mod tests {
             }
         }
         assert_eq!(alive, 1, "重复 spawn 必须中止旧 worker，存活数不能变成 2");
+    }
+
+    /// 对抗性：未配置任何 task 保留期时，不得误删迁移前历史行；且全部 Agent 被硬删除后仍须按全局保留期清理孤儿行。
+    #[tokio::test]
+    async fn legacy_tasks_require_task_limit_and_orphans_purge_when_no_agents_exist() {
+        let db = setup_db().await;
+        let now = crate::now_millis();
+        let deleted_agent = Uuid::from_u128(42);
+
+        // 1) 只配置 js_result 保留期、未配置 database_limit_task：1005 条 legacy NULL 行一行都不许删
+        insert_limit(&db, "global", "database_limit_js_result", DAY_MS).await;
+        for _ in 0..1_005 {
+            insert_task(&db, deleted_agent, None).await;
+        }
+        let report_no_task_limit = sweep_once(&db, false, 0).await.expect("sweep");
+        assert_eq!(
+            report_no_task_limit.task_legacy, 0,
+            "未配置 task 保留期时严禁清理历史 task 行"
+        );
+        assert_eq!(count::<task::Entity>(&db).await, 1_005);
+
+        // 2) 配置全局 task 保留期且 monitoring_uuid 为空表：过期的孤儿行（含新建有 created_at 的行）必须正常清理
+        insert_limit(&db, "global", "database_limit_task", DAY_MS).await;
+        insert_task(&db, deleted_agent, Some(now - 2 * DAY_MS)).await;
+        let report_with_limit = sweep_once(&db, false, 0).await.expect("sweep");
+        assert_eq!(
+            report_with_limit.task_orphan, 1,
+            "monitoring_uuid 为空时孤儿行仍必须被清理"
+        );
+        assert!(
+            report_with_limit.task_legacy >= 5,
+            "配置 task 保留期后越过 margin 的无时间戳僵尸历史行应被回收"
+        );
     }
 }

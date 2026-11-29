@@ -109,9 +109,13 @@ jobs:
       - build-server-linux
       - build
       - test
-    # fork-local：个别平台构建失败也照常发布（上游为 needs 全部成功后发布），
-    # 但测试必须是绿的——否则「测试不过照样发版」等于没有测试门禁。
-    if: always() && needs.test.result == 'success' && needs.prepare.outputs.publish == 'true'
+    # fork-local：非核心交叉平台构建失败也允许发布（上游为 needs 全部成功后发布），
+    # 但核心 Linux server 构建与测试必须是绿的——避免测试失败或核心产物缺失时照常发版。
+    if: >-
+      always()
+      && needs.test.result == 'success'
+      && needs.build-server-linux.result == 'success'
+      && needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -144,13 +148,14 @@ jobs:
           generate_release_notes: true
           files: dist/*
 
-  # 只等 Linux server 构建，不受 agent / Windows / macOS 构建结果影响，也不影响 GitHub Release 的发布
+  # 只等 Linux server 构建与测试通过，不受 agent / Windows / macOS 构建结果影响
   publish-docker-server:
     name: Publish Docker image
     needs:
       - prepare
       - build-server-linux
-    if: needs.prepare.outputs.publish == 'true'
+      - test
+    if: needs.test.result == 'success' && needs.prepare.outputs.publish == 'true'
     permissions:
       actions: write
       contents: read

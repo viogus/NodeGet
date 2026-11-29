@@ -137,7 +137,9 @@ pub struct LoggingConfig {
 }
 
 /// 数据库配置结构体，定义数据库连接参数。
-#[derive(Serialize, Deserialize, Debug, Clone)]
+///
+/// 手写 `Debug` 对 `database_url` 中的密码段脱敏，防止日志输出泄露数据库凭据。
+#[derive(Serialize, Deserialize, Clone)]
 pub struct DatabaseConfig {
     /// 数据库连接 URL
     pub database_url: String,
@@ -153,6 +155,38 @@ pub struct DatabaseConfig {
     pub max_connections: Option<u32>,
     /// TimescaleDB 时序优化配置（可选，仅对安装了 timescaledb 扩展的 PostgreSQL 生效）
     pub timescale: Option<ng_core::config::TimescaleConfig>,
+}
+
+/// 脱敏数据库连接串中的 `user:password@host` 密码段。
+fn redact_database_url(raw: &str) -> String {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return raw.to_owned();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        return raw.to_owned();
+    };
+    if let Some((user, _password)) = userinfo.split_once(':') {
+        format!("{scheme}://{user}:***REDACTED***@{host}{tail}")
+    } else {
+        raw.to_owned()
+    }
+}
+
+impl std::fmt::Debug for DatabaseConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_url = redact_database_url(&self.database_url);
+        f.debug_struct("DatabaseConfig")
+            .field("database_url", &redacted_url)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("acquire_timeout_ms", &self.acquire_timeout_ms)
+            .field("idle_timeout_ms", &self.idle_timeout_ms)
+            .field("max_lifetime_ms", &self.max_lifetime_ms)
+            .field("max_connections", &self.max_connections)
+            .field("timescale", &self.timescale)
+            .finish()
+    }
 }
 
 impl ServerConfig {
@@ -189,10 +223,14 @@ impl ServerConfig {
             let new_uuid = uuid::Uuid::new_v4().to_string();
             let new_content = replace_auto_gen_uuid(&content, "server_uuid", &new_uuid);
 
-            // 原子写入：先写 .tmp，成功后 rename，避免崩溃导致配置文件损坏
-            let tmp_path = path.as_ref().with_extension("tmp");
-            fs::write(&tmp_path, &new_content).await?;
-            fs::rename(&tmp_path, path.as_ref()).await?;
+            // 原子写入：先写带随机后缀的临时文件并继承原文件权限（默认 0600），再 rename 覆盖
+            let tmp_path = format!("{}.tmp.{}", path.as_ref().display(), uuid::Uuid::new_v4());
+            crate::config::write_config_atomically(
+                path.as_ref(),
+                Path::new(&tmp_path),
+                &new_content,
+            )
+            .await?;
 
             // 3. 解析替换后的配置
             let config: Self = toml::from_str(&new_content)?;
@@ -280,8 +318,8 @@ max_batch_size = 500
             config.unix_socket_path,
             Some("/tmp/nodeget.sock".to_owned())
         );
-        assert_eq!(config.max_request_body_size, Some(5242880));
-        assert_eq!(config.max_response_body_size, Some(52428800));
+        assert_eq!(config.max_request_body_size, Some(5_242_880));
+        assert_eq!(config.max_response_body_size, Some(52_428_800));
         assert_eq!(config.tls_cert, Some("/etc/tls/cert.pem".to_owned()));
         assert_eq!(config.tls_key, Some("/etc/tls/key.pem".to_owned()));
         assert_eq!(config.static_path, Some("./files/".to_owned()));
@@ -291,8 +329,8 @@ max_batch_size = 500
         assert_eq!(db.database_url, "postgres://user:pass@localhost/nodeget");
         assert_eq!(db.connect_timeout_ms, Some(5000));
         assert_eq!(db.acquire_timeout_ms, Some(10000));
-        assert_eq!(db.idle_timeout_ms, Some(600000));
-        assert_eq!(db.max_lifetime_ms, Some(1800000));
+        assert_eq!(db.idle_timeout_ms, Some(600_000));
+        assert_eq!(db.max_lifetime_ms, Some(1_800_000));
         assert_eq!(db.max_connections, Some(20));
 
         let logging = config.logging.unwrap();
@@ -312,9 +350,9 @@ max_batch_size = 500
 
     #[test]
     fn monitoring_buffer_config_defaults() {
-        let toml_str = r#"
+        let toml_str = r"
 [monitoring_buffer]
-"#;
+";
         let config: MonitoringBufferConfig = toml::from_str(toml_str).unwrap();
         assert!(config.flush_interval_ms.is_none());
         assert!(config.max_batch_size.is_none());
@@ -424,5 +462,22 @@ database_url = "sqlite://./db/nodeget.db"
             config.database.database_url,
             deserialized.database.database_url
         );
+    }
+
+    #[test]
+    fn database_config_debug_redacts_password() {
+        let cfg = DatabaseConfig {
+            database_url: "postgresql://nodeget_user:super_secret_pw@127.0.0.1:5432/nodeget_db"
+                .to_owned(),
+            connect_timeout_ms: None,
+            acquire_timeout_ms: None,
+            idle_timeout_ms: None,
+            max_lifetime_ms: None,
+            max_connections: None,
+            timescale: None,
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("postgresql://nodeget_user:***REDACTED***@127.0.0.1:5432/nodeget_db"));
+        assert!(!dbg.contains("super_secret_pw"));
     }
 }

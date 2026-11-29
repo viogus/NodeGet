@@ -117,7 +117,7 @@ loop {
 | （merge）                                  | `ng_static::router::router()`（静态文件 + WebDAV）                                                                                                                                                                 |
 | `/worker-route/...`、`/nodeget/worker-route/...` | `add_worker_routes` 为每个前缀注册 3 个变体（bare、trailing slash、`{*path}`），统一经 `worker_route` 取出 `route_name` → `handle_js_worker_route`                                                                    |
 | （merge）                                  | `ng_terminal::router()`                                                                                                                                                                                           |
-| `.fallback()`                              | WS upgrade → `call_rpc`；否则 `StaticCache.get_http_root` → `serve_static_file`，否则 `call_rpc`                                                                                                                    |
+| `.fallback()`                              | WS upgrade → `call_rpc`；否则 `StaticCache.get_http_root`（且 `model.enable == true`）→ `serve_static_file`，否则 `call_rpc`                                                                                       |
 
 所有对 jsonrpsee service 的调用都经 `call_rpc`：出错返回 500 + 记录日志（**不** `unwrap` panic）。
 

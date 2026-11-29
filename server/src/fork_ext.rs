@@ -12,7 +12,12 @@
 //! 以后新增 fork 功能优先加在这里，不要直接改 `serve.rs`。
 
 use ng_config::config::server::ServerConfig;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{debug, warn};
+
+/// 标记是否已完成冷启动首轮后台初始化（冷启动时 `init_db_connection` 已执行过 `TimescaleDB` 同步，
+/// 热重载时才需要由 `spawn_background_workers` 重新对账策略）。
+static INITIAL_START_COMPLETED: AtomicBool = AtomicBool::new(false);
 
 /// 注册 fork 的 RPC 策略。
 ///
@@ -49,7 +54,21 @@ pub fn inject_rpc_policies(config: &ServerConfig) {
 ///
 /// - `config`：本轮使用的服务器配置
 pub fn spawn_background_workers(config: &ServerConfig) {
+    if INITIAL_START_COMPLETED.swap(true, Ordering::AcqRel)
+        && let Some(db) = ng_db::get_db()
+    {
+        let timescale_cfg = config.database.timescale.clone();
+        tokio::spawn(async move {
+            let _ =
+                ng_db::timescale::setup_timescale_if_available(db, timescale_cfg.as_ref()).await;
+        });
+    }
     spawn_retention_worker(config);
+}
+
+/// 服务关闭或热重载前的异步收尾钩子（刷写 JS→RPC 审计快照等）。
+pub async fn flush_pending() {
+    ng_js_runtime::js_audit::flush_on_shutdown().await;
 }
 
 /// 拉起数据库保留期清理 worker。

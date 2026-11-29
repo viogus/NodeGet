@@ -132,11 +132,15 @@ async fn delete_snapshots(
             batch.and_where(traffic_snapshot::Column::UuidId.eq(uuid_id));
         }
 
-        let deleted = traffic_snapshot::Entity::delete_many()
-            .filter(traffic_snapshot::Column::Id.in_subquery(batch))
-            .exec(db)
-            .await?
-            .rows_affected;
+        // 外层 DELETE 必须同步携带分区时间列（`snapshot_time`）与分段列（`uuid_id`）条件：
+        // 否则 TimescaleDB 无法在外层做 chunk 裁剪与压缩段过滤，会扫描/解压无关压缩 chunk。
+        let mut delete = traffic_snapshot::Entity::delete_many()
+            .filter(traffic_snapshot::Column::SnapshotTime.lte(end_time))
+            .filter(traffic_snapshot::Column::Id.in_subquery(batch));
+        if let Some(uuid_id) = uuid_id {
+            delete = delete.filter(traffic_snapshot::Column::UuidId.eq(uuid_id));
+        }
+        let deleted = delete.exec(db).await?.rows_affected;
         deleted_total += deleted;
         if deleted < batch_size {
             return Ok(deleted_total);

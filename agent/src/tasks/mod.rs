@@ -284,19 +284,30 @@ async fn execute_task_direct(
         }
 
         TaskEventType::EditConfig(config_string) => {
-            let _parsed: AgentConfig = match toml::from_str(config_string) {
+            let parsed: AgentConfig = match toml::from_str(config_string) {
                 Ok(config) => config,
                 Err(e) => {
                     return Err(NodegetError::Other(format!("Config parse error: {e}")).into());
                 }
             };
+            if let Err(e) = parsed.validate() {
+                return Err(
+                    NodegetError::InvalidInput(format!("Config validation error: {e}")).into(),
+                );
+            }
 
             let args = AGENT_ARGS
                 .get()
                 .ok_or_else(|| NodegetError::Other("Agent args not initialized".to_owned()))?;
-            fs::write(&args.config, config_string)
-                .await
-                .map_err(|e| NodegetError::Other(format!("Failed to write config file: {e}")))?;
+            let target_path = std::path::Path::new(&args.config);
+            let temp_path = format!("{}.tmp.{}", args.config, uuid::Uuid::new_v4());
+            ng_config::config::write_config_atomically(
+                target_path,
+                std::path::Path::new(&temp_path),
+                config_string,
+            )
+            .await
+            .map_err(|e| NodegetError::Other(format!("Failed to write config file: {e}")))?;
 
             Ok(TaskEventResult::EditConfig(true))
         }

@@ -32,15 +32,15 @@ const DEFAULT_CHANNEL_CAPACITY: usize = 10000;
 /// 全局 `MonitoringBuffers` 单例。
 ///
 /// 用 `Mutex<Option<…>>` 而非 `OnceLock`，使配置热重载（reload）时 `flush_and_shutdown`
-/// 能 `take()` 走旧实例，下一次 `init()` 重新 `replace` 并 spawn 新的 flush_loop。
-/// 若用 `OnceLock`（set 后不可重置），reload 后 `init()` 会提前 return 不重建 flush_loop，
+/// 能 `take()` 走旧实例，下一次 `init()` 重新 `replace` 并 spawn 新的 `flush_loop`。
+/// 若用 `OnceLock`（set 后不可重置），reload 后 `init()` 会提前 return 不重建 `flush_loop`，
 /// 而旧 sender 已被 `flush_and_shutdown` 关闭，导致监控数据静默全丢。详见 REVIEW C-1。
 static BUFFERS: std::sync::Mutex<Option<MonitoringBuffers>> = std::sync::Mutex::new(None);
 
 /// 在已初始化的 buffer 上运行闭包；未初始化时返回 `None`。
 ///
 /// 不返回 `&MonitoringBuffers` 引用，因为底层是 `Mutex`，guard 不能跨 `&'static` 暴露。
-/// 调用方（report_static/dynamic/summary 的 send 路径）用闭包做短暂同步访问即可。
+/// 调用方（`report_static` / `report_dynamic` / `report_dynamic_summary` 的 send 路径）用闭包做短暂同步访问即可。
 pub fn with_buffers<R>(f: impl FnOnce(&MonitoringBuffers) -> R) -> Option<R> {
     let guard = BUFFERS
         .lock()
@@ -154,8 +154,8 @@ pub fn init(config: Option<&MonitoringBufferConfig>) {
 /// Drop 掉所有 `sender` 使 `channel` 关闭，`flush_loop` 的 `rx.recv()` 返回 `None`，
 /// 触发最后一次 flush 后退出。通过 `JoinHandle` + timeout 等待 flush 完成，避免固定 sleep。
 ///
-/// 关键：本函数 **take() 走全局单例**（清空 `BUFFERS`），使下一次 `init()` 能重新
-/// `replace` 并 spawn 新的 flush_loop。否则 `OnceLock`/残留单例会让 reload 后的 `init()`
+/// 关键：本函数 **`take()` 走全局单例**（清空 `BUFFERS`），使下一次 `init()` 能重新
+/// `replace` 并 spawn 新的 `flush_loop`。否则 `OnceLock`/残留单例会让 reload 后的 `init()`
 /// 提前 return，监控数据静默全丢（详见 REVIEW C-1）。
 ///
 /// 内部 `FLUSH_HANDLES` Mutex 即便被 poison 也通过 `into_inner` 恢复，不会 panic。
@@ -336,6 +336,8 @@ async fn flush_loop<E, A>(
 
 /// `SQLite` 单条 SQL 语句最多支持的绑定参数数量。
 const SQLITE_MAX_VARIABLE_NUMBER: usize = 999;
+/// `PostgreSQL` 单条 SQL 语句最多支持的绑定参数数量（`u16::MAX`）。
+const POSTGRES_MAX_VARIABLE_NUMBER: usize = 65_535;
 
 /// 执行一次批量 INSERT，将缓冲区中的数据写入数据库。
 ///
@@ -364,13 +366,13 @@ where
 
     let is_sqlite = db.get_database_backend() == sea_orm::DatabaseBackend::Sqlite;
 
-    // SQLite 参数数量限制 (999)，根据列数动态计算每子批次最大行数
-    let chunk_size = if is_sqlite {
-        let sqlite_batch_limit = SQLITE_MAX_VARIABLE_NUMBER / num_columns.max(1);
-        sqlite_batch_limit.min(total)
+    // SQLite (999) 与 PostgreSQL (65535) 均有绑定参数上限，按列数动态计算每子批次最大行数
+    let max_vars = if is_sqlite {
+        SQLITE_MAX_VARIABLE_NUMBER
     } else {
-        total
+        POSTGRES_MAX_VARIABLE_NUMBER
     };
+    let chunk_size = (max_vars / num_columns.max(1)).max(1).min(total);
 
     let mut inserted: usize = 0;
     let mut dropped: usize = 0;

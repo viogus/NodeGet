@@ -31,9 +31,18 @@ pub async fn js_inline_call(
     params_json: String,
     timeout_sec: Option<f64>,
     inline_caller: Option<String>,
-    inline_depth: u32,
+    _js_supplied_depth: u32,
 ) -> StdResult<String, Error> {
+    // 递归深度必须以当前 Worker OS 线程上 Rust 维护的权威深度为准，忽略 JS 传入的值，
+    // 否则脚本直接调用 `__nodeget_inline_call_raw(..., 0)` 即可绕过 MAX_INLINE_DEPTH 打满阻塞池。
+    let inline_depth = crate::server_runtime::current_inline_depth().saturating_add(1);
     debug!(target: "js_runtime", js_worker_name = %js_worker_name, inline_depth, "executing inline call");
+
+    crate::js_audit::ensure_flusher();
+    crate::js_audit::record(
+        inline_caller.as_deref(),
+        &format!("inline_call:{js_worker_name}"),
+    );
 
     let result_json = spawn_on_server_runtime(async move {
         get_js_worker_service()

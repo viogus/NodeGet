@@ -256,6 +256,9 @@ mod tests {
         let err = toml::from_str::<Wrapper>("[timescale]\nchunk_interval_hour = 6\n")
             .expect_err("拼错的键必须被拒绝");
         let text = err.to_string();
-        assert!(text.contains("chunk_interval_hour"), "错误信息应指出未知键：{text}");
+        assert!(
+            text.contains("chunk_interval_hour"),
+            "错误信息应指出未知键：{text}"
+        );
     }
 }

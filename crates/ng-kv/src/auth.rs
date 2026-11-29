@@ -542,6 +542,34 @@ pub async fn resolve_kv_list_namespace_permission(
     Err(NodegetError::PermissionDenied("No permission to list KV namespaces".to_owned()).into())
 }
 
+/// 检查是否有创建命名空间的权限
+/// 只有 `SuperToken` 才有权限创建命名空间
+///
+/// # 参数
+/// * `token` - 令牌字符串
+///
+/// # 返回值
+/// 如果有权限返回 `Ok(())`，否则返回错误
+pub async fn check_kv_create_permission(token: &str) -> anyhow::Result<()> {
+    trace!(target: "kv", "checking create namespace permission");
+    let checker = get_checker()?;
+    let token_or_auth = TokenOrAuth::from_full_token(token)
+        .map_err(|e| NodegetError::ParseError(format!("Failed to parse token: {e}")))?;
+
+    // 只有 SuperToken 才能创建命名空间
+    let is_super_token = checker
+        .check_super_token(&token_or_auth)
+        .await
+        .map_err(|e| NodegetError::PermissionDenied(format!("{e}")))?;
+
+    if is_super_token {
+        return Ok(());
+    }
+
+    warn!(target: "kv", "create namespace permission denied: not a super token");
+    Err(NodegetError::PermissionDenied("Only SuperToken can create KV namespace".to_owned()).into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,32 +703,4 @@ mod tests {
     fn validate_key_pattern_valid_no_wildcard_complex() {
         assert!(validate_key_pattern("config.json").is_ok());
     }
-}
-
-/// 检查是否有创建命名空间的权限
-/// 只有 `SuperToken` 才有权限创建命名空间
-///
-/// # 参数
-/// * `token` - 令牌字符串
-///
-/// # 返回值
-/// 如果有权限返回 Ok(()，否则返回错误
-pub async fn check_kv_create_permission(token: &str) -> anyhow::Result<()> {
-    trace!(target: "kv", "checking create namespace permission");
-    let checker = get_checker()?;
-    let token_or_auth = TokenOrAuth::from_full_token(token)
-        .map_err(|e| NodegetError::ParseError(format!("Failed to parse token: {e}")))?;
-
-    // 只有 SuperToken 才能创建命名空间
-    let is_super_token = checker
-        .check_super_token(&token_or_auth)
-        .await
-        .map_err(|e| NodegetError::PermissionDenied(format!("{e}")))?;
-
-    if is_super_token {
-        return Ok(());
-    }
-
-    warn!(target: "kv", "create namespace permission denied: not a super token");
-    Err(NodegetError::PermissionDenied("Only SuperToken can create KV namespace".to_owned()).into())
 }

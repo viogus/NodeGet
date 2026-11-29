@@ -252,61 +252,69 @@ impl AgentConfig {
             let new_uuid = uuid::Uuid::new_v4().to_string();
             let new_content = replace_auto_gen_uuid(&content, "agent_uuid", &new_uuid);
 
-            // 原子写入：先写 .tmp，成功后 rename，避免崩溃导致配置文件损坏
-            let tmp_path = path.as_ref().with_extension("tmp");
-            fs::write(&tmp_path, &new_content).await?;
-            fs::rename(&tmp_path, path.as_ref()).await?;
+            // 原子写入：先写带随机后缀的临时文件并继承原文件权限（默认 0600），再 rename 覆盖
+            let tmp_path = format!("{}.tmp.{}", path.as_ref().display(), uuid::Uuid::new_v4());
+            crate::config::write_config_atomically(
+                path.as_ref(),
+                Path::new(&tmp_path),
+                &new_content,
+            )
+            .await?;
 
             new_content
         } else {
             content
         };
 
-        // 3. 解析 TOML 为 AgentConfig
+        // 3. 解析 TOML 为 AgentConfig 并校验运行期不变式
         let config: Self = toml::from_str(&config_content)?;
+        config.validate()?;
 
-        // 4. 校验 connect_timeout_ms 不为零
-        if matches!(config.connect_timeout_ms, Some(0)) {
+        Ok(config)
+    }
+
+    /// 校验 `AgentConfig` 的业务不变式（启动加载与远端 `EditConfig` 热更新共用）。
+    ///
+    /// # Errors
+    ///
+    /// 当 `connect_timeout_ms == 0`、`server[].name` 重复、或采样上报间隔为 0 / 非整数倍时返回错误。
+    pub fn validate(&self) -> Result<(), String> {
+        // 1. 校验 connect_timeout_ms 不为零
+        if matches!(self.connect_timeout_ms, Some(0)) {
             warn!(target: "config", "配置验证失败: connect_timeout_ms 不能为 0");
-            return Err("connect_timeout_ms must be greater than 0".into());
+            return Err("connect_timeout_ms must be greater than 0".to_owned());
         }
 
-        // 5. 校验 server name 不能重复
-        if let Some(servers) = &config.server {
+        // 2. 校验 server name 不能重复
+        if let Some(servers) = &self.server {
             let mut seen = HashSet::with_capacity(servers.len());
             for server in servers {
                 if !seen.insert(&server.name) {
                     warn!(target: "config", "配置验证失败: 重复的服务器名称 '{}'", server.name);
-                    return Err(format!("Duplicate server name '{}' in config", server.name).into());
+                    return Err(format!("Duplicate server name '{}' in config", server.name));
                 }
             }
         }
 
-        // 6. 校验 dynamic_report_interval_ms 必须是 dynamic_summary_report_interval_ms 的整数倍
-        {
-            let dynamic_interval = config.dynamic_report_interval_ms_or_default();
-            let summary_interval = config.dynamic_summary_report_interval_ms_or_default();
-            if summary_interval == 0 {
-                warn!(target: "config", "配置验证失败: dynamic_summary_report_interval_ms 不能为 0");
-                return Err("dynamic_summary_report_interval_ms must be greater than 0".into());
-            }
-            // dynamic_report_interval_ms == 0 时，运行期 ticks_per_dynamic = 0/N = 0，
-            // 会使「tick_count >= ticks_per_dynamic」恒真（每 tick 都发 dynamic），
-            // 且 0 作为退化非法间隔应被显式拒绝（0 % N == 0 会绕过下方的倍数检查）。
-            if dynamic_interval == 0 {
-                warn!(target: "config", "配置验证失败: dynamic_report_interval_ms 不能为 0");
-                return Err("dynamic_report_interval_ms must be greater than 0".into());
-            }
-            if !dynamic_interval.is_multiple_of(summary_interval) {
-                warn!(target: "config", "配置验证失败: dynamic_report_interval_ms ({dynamic_interval}) 不是 dynamic_summary_report_interval_ms ({summary_interval}) 的整数倍");
-                return Err(format!(
-                    "dynamic_report_interval_ms ({dynamic_interval}) must be an integer multiple of dynamic_summary_report_interval_ms ({summary_interval})"
-                )
-                    .into());
-            }
+        // 3. 校验 dynamic_report_interval_ms 必须是 dynamic_summary_report_interval_ms 的整数倍
+        let dynamic_interval = self.dynamic_report_interval_ms_or_default();
+        let summary_interval = self.dynamic_summary_report_interval_ms_or_default();
+        if summary_interval == 0 {
+            warn!(target: "config", "配置验证失败: dynamic_summary_report_interval_ms 不能为 0");
+            return Err("dynamic_summary_report_interval_ms must be greater than 0".to_owned());
+        }
+        if dynamic_interval == 0 {
+            warn!(target: "config", "配置验证失败: dynamic_report_interval_ms 不能为 0");
+            return Err("dynamic_report_interval_ms must be greater than 0".to_owned());
+        }
+        if !dynamic_interval.is_multiple_of(summary_interval) {
+            warn!(target: "config", "配置验证失败: dynamic_report_interval_ms ({dynamic_interval}) 不是 dynamic_summary_report_interval_ms ({summary_interval}) 的整数倍");
+            return Err(format!(
+                "dynamic_report_interval_ms ({dynamic_interval}) must be an integer multiple of dynamic_summary_report_interval_ms ({summary_interval})"
+            ));
         }
 
-        Ok(config)
+        Ok(())
     }
 }
 
@@ -382,7 +390,7 @@ allow_task_type = ["ping", "tcp_ping", "version"]
         assert_eq!(config.log_level, Some("debug".to_owned()));
         assert_eq!(config.dynamic_report_interval_ms, Some(2000));
         assert_eq!(config.dynamic_summary_report_interval_ms, Some(1000));
-        assert_eq!(config.static_report_interval_ms, Some(600000));
+        assert_eq!(config.static_report_interval_ms, Some(600_000));
         assert_eq!(config.connect_timeout_ms, Some(3000));
         assert_eq!(config.exec_max_character, Some(5000));
         assert_eq!(config.terminal_shell, Some("/bin/zsh".to_owned()));
@@ -464,10 +472,7 @@ agent_uuid = "550e8400-e29b-41d4-a716-446655440000"
 connect_timeout_ms = 5000
 "#;
         let config: AgentConfig = toml::from_str(toml_str).unwrap();
-        assert_eq!(
-            config.connect_timeout_duration(),
-            Duration::from_millis(5000)
-        );
+        assert_eq!(config.connect_timeout_duration(), Duration::from_secs(5));
     }
 
     #[test]

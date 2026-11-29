@@ -67,8 +67,7 @@ impl ServerArgs {
             }
         }
 
-        let args = Self::parse();
-        args
+        Self::parse()
     }
 
     /// 获取当前子命令关联的配置文件路径。

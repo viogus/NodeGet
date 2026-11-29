@@ -95,15 +95,22 @@ pub async fn delete_dynamic(
             if ids.is_empty() {
                 0
             } else {
-                dynamic_monitoring::Entity::delete_many()
-                    .filter(dynamic_monitoring::Column::Id.is_in(ids))
-                    .exec(db)
-                    .await
-                    .map_err(|e| {
-                        error!(target: "monitoring", error = %e, "Database delete error");
-                        NodegetError::DatabaseError(format!("Database delete error: {e}"))
-                    })?
-                    .rows_affected
+                // 同步在外层 DELETE 附带时间与 uuid_id 过滤条件，使 TimescaleDB 能裁剪无关 chunk
+                apply_resolved_conditions::<dynamic_monitoring::Entity, _>(
+                    dynamic_monitoring::Entity::delete_many()
+                        .filter(dynamic_monitoring::Column::Id.is_in(ids)),
+                    &resolved_conditions,
+                    dynamic_monitoring::Column::UuidId,
+                    dynamic_monitoring::Column::Timestamp,
+                    dynamic_monitoring::Column::StorageTime,
+                )
+                .exec(db)
+                .await
+                .map_err(|e| {
+                    error!(target: "monitoring", error = %e, "Database delete error");
+                    NodegetError::DatabaseError(format!("Database delete error: {e}"))
+                })?
+                .rows_affected
             }
         } else {
             let query = apply_resolved_conditions::<dynamic_monitoring::Entity, _>(

@@ -75,7 +75,7 @@ crates/ng-config/src/
 - `ServerConfig` (`crates/ng-config/src/config/server.rs:13`)：`server_uuid: uuid::Uuid`（`#[serde(deserialize_with = "deserialize_uuid_or_auto")]`）、`ws_listener: String`（必填）、`jsonrpc_max_connections: Option<u32>`、`enable_unix_socket: Option<bool>`、`unix_socket_path: Option<String>`、`logging: Option<LoggingConfig>`、`database: DatabaseConfig`（必填）、`monitoring_buffer: Option<MonitoringBufferConfig>`、`max_request_body_size: Option<u32>`、`max_response_body_size: Option<u32>`、`tls_cert: Option<String>`、`tls_key: Option<String>`、`static_path: Option<String>`、`db_path: Option<String>`。
 - `MonitoringBufferConfig` (`crates/ng-config/src/config/server.rs:63`)：`flush_interval_ms: Option<u64>`、`max_batch_size: Option<usize>`、`channel_capacity: Option<usize>`。文档默认值（在别处应用）：flush `500ms`、batch `1000`、channel `10000`。
 - `LoggingConfig` (`crates/ng-config/src/config/server.rs:87`)：`log_filter`、`json_log_file`、`json_log_filter`、`memory_log_capacity`、`memory_log_filter`，皆 `Option`。过滤语法遵循 `RUST_LOG`；虚拟 target `"db"` 在同级别展开为 `sea_orm`/`sea_orm_migration`/`sqlx`；`RUST_LOG` 环境变量覆盖 `log_filter`；`memory_log` 可经 `nodeget-server_log` RPC 查询。
-- `DatabaseConfig` (`crates/ng-config/src/config/server.rs:107`)：`database_url: String`（必填）、`connect_timeout_ms`、`acquire_timeout_ms`、`idle_timeout_ms`、`max_lifetime_ms`（皆 `Option<u64>`）、`max_connections: Option<u32>`。
+- `DatabaseConfig` (`crates/ng-config/src/config/server.rs`)：`database_url: String`（必填）、`connect_timeout_ms`、`acquire_timeout_ms`、`idle_timeout_ms`、`max_lifetime_ms`（皆 `Option<u64>`）、`max_connections: Option<u32>`、`timescale: Option<TimescaleConfig>`；手写 `Debug` 自动脱敏 `database_url` 中的密码段（输出 `***REDACTED***`）。
 
 ### AgentConfig 与相关（`config/agent.rs`）
 

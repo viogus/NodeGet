@@ -8,13 +8,13 @@ use ng_core::permission::data_structure::Limit;
 use ng_core::permission::token_auth::TokenOrAuth;
 use ng_db::entity::token;
 use ng_infra::server::to_rpc_error;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{ActiveModelTrait, Set};
 use serde_json::value::RawValue;
 use tracing::{debug, warn};
 
 use crate::cache::TokenCache;
+use crate::rpc::utils::{extract_target_identifier, find_target_token};
 use crate::super_token::check_super_token;
-use crate::rpc::utils::extract_target_identifier;
 
 /// 编辑指定令牌的权限限制（仅超级令牌可调用）。
 ///
@@ -35,7 +35,8 @@ pub async fn edit(
     limit: Vec<Limit>,
 ) -> RpcResult<Box<RawValue>> {
     let process_logic = async {
-        debug!(target: "token", target_token = %target_token, "processing token edit request");
+        let redacted_target = extract_target_identifier(&target_token);
+        debug!(target: "token", target_token = %redacted_target, "processing token edit request");
         let token_or_auth = TokenOrAuth::from_full_token(&token_input)
             .map_err(|e| NodegetError::ParseError(format!("Failed to parse token: {e}")))?;
 
@@ -52,33 +53,13 @@ pub async fn edit(
             .into());
         }
 
-        debug!(target: "token", target_token = %target_token, "Super token verified, finding target token");
+        debug!(target: "token", target_token = %redacted_target, "Super token verified, finding target token");
 
         let db = ng_db::get_db().ok_or_else(|| {
             NodegetError::ConfigNotFound("Database connection not initialized".to_owned())
         })?;
 
-        let model = if let Some(model) = token::Entity::find()
-            .filter(token::Column::TokenKey.eq(&target_token))
-            .one(db)
-            .await
-            .map_err(|e| NodegetError::DatabaseError(format!("Database query error: {e}")))?
-        {
-            model
-        } else if let Some(model) = token::Entity::find()
-            .filter(token::Column::Username.eq(&target_token))
-            .one(db)
-            .await
-            .map_err(|e| NodegetError::DatabaseError(format!("Database query error: {e}")))?
-        {
-            model
-        } else {
-            return Err(NodegetError::NotFound(format!(
-                "Token not found by key/username: {}",
-                extract_target_identifier(&target_token)
-            ))
-            .into());
-        };
+        let model = find_target_token(&target_token).await?;
 
         // 超级令牌（id=1）不可被编辑：与 token_delete 的 `.ne(1)` 保护对齐。
         // 超管权限来自 check_super_token 的常量时间凭据比较，绕过 token_limit，

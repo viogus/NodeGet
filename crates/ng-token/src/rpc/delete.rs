@@ -12,8 +12,8 @@ use serde_json::value::RawValue;
 use tracing::{debug, warn};
 
 use crate::cache::TokenCache;
+use crate::rpc::utils::{extract_target_identifier, find_target_token};
 use crate::super_token::check_super_token;
-use crate::rpc::utils::extract_target_identifier;
 
 /// 按 token_key 从数据库删除令牌（排除 ID=1 的超级令牌）。
 ///
@@ -90,7 +90,8 @@ async fn delete_token_by_username(username: String) -> Result<DeleteResult, sea_
 /// 5. 刷新 TokenCache
 pub async fn delete(token: String, target_token: String) -> RpcResult<Box<RawValue>> {
     let process_logic = async {
-        debug!(target: "token", target_token = %target_token, "processing token delete request");
+        let redacted_target = extract_target_identifier(&target_token).to_owned();
+        debug!(target: "token", target_token = %redacted_target, "processing token delete request");
         let token_or_auth = TokenOrAuth::from_full_token(&token)
             .map_err(|e| NodegetError::ParseError(format!("Failed to parse token: {e}")))?;
 
@@ -106,74 +107,64 @@ pub async fn delete(token: String, target_token: String) -> RpcResult<Box<RawVal
             .into());
         }
 
-        debug!(target: "token", target_token = %target_token, "Super token verified, proceeding with delete");
+        debug!(target: "token", target_token = %redacted_target, "Super token verified, proceeding with delete");
 
         if target_token.trim().is_empty() {
             return Err(
                 NodegetError::InvalidInput("target_token cannot be empty".to_string()).into(),
             );
         }
-        let target_token_to_delete = target_token;
 
-        let db = ng_db::get_db().ok_or_else(|| {
-            NodegetError::DatabaseError("Database connection not initialized".to_owned())
-        })?;
-        let super_record = token_entity::Entity::find_by_id(1)
-            .one(db)
-            .await
-            .map_err(|e| NodegetError::DatabaseError(format!("Database error: {e}")))?
-            .ok_or_else(|| {
-                NodegetError::NotFound("Super Token record (ID 1) not found in database".to_owned())
-            })?;
-
-        debug!(target: "token", target = %target_token_to_delete, "Super record found, checking if target is super token");
-
-        // 超级令牌不可被删除，通过 key 和 username 两个维度检查
-        let target_is_super_by_key = target_token_to_delete == super_record.token_key;
-        let target_is_super_by_username =
-            super_record.username.as_deref() == Some(target_token_to_delete.as_str());
-
-        if target_is_super_by_key || target_is_super_by_username {
+        // 先按完整标识符精确查找（支持 `[agent]:<uuid>`），未命中再回退切分后的标识符（支持 `key:secret`）
+        let model = find_target_token(&target_token).await?;
+        if model.id == 1 {
             warn!(target: "token", "attempted to delete the super token");
             return Err(
                 NodegetError::PermissionDenied("SuperToken cannot be deleted".to_owned()).into(),
             );
         }
 
-        let delete_result_by_key = delete_token_by_key(target_token_to_delete.clone())
-            .await
-            .map_err(|e| NodegetError::DatabaseError(e.to_string()))?;
-
-        let raw = if delete_result_by_key.rows_affected > 0 {
-            debug!(target: "token", target = %target_token_to_delete, matched_by = "token_key", "Token deleted successfully");
-            serde_json::value::to_raw_value(&serde_json::json!({
-                "message": format!("Token {target_token_to_delete} deleted successfully by SuperToken"),
-                "rows_affected": delete_result_by_key.rows_affected,
-                "matched_by": "token_key"
-            }))
-                .map_err(NodegetError::from)?
+        let matched_by_key = model.token_key == target_token || model.token_key == redacted_target;
+        let display_target = if matched_by_key {
+            model.token_key.clone()
         } else {
-            let delete_result_by_username =
-                delete_token_by_username(target_token_to_delete.clone())
-                    .await
-                    .map_err(|e| NodegetError::DatabaseError(e.to_string()))?;
-
-            if delete_result_by_username.rows_affected > 0 {
-                debug!(target: "token", target = %target_token_to_delete, matched_by = "username", "Token deleted successfully");
-                serde_json::value::to_raw_value(&serde_json::json!({
-                    "message": format!("Token {target_token_to_delete} deleted successfully by SuperToken"),
-                    "rows_affected": delete_result_by_username.rows_affected,
-                    "matched_by": "username"
-                }))
-                    .map_err(NodegetError::from)?
-            } else {
-                return Err(NodegetError::NotFound(format!(
-                    "Token not found by key/username: {}",
-                    extract_target_identifier(&target_token_to_delete)
-                ))
-                .into());
-            }
+            model
+                .username
+                .clone()
+                .unwrap_or_else(|| model.token_key.clone())
         };
+
+        let (delete_result, matched_by) = if matched_by_key {
+            (
+                delete_token_by_key(model.token_key)
+                    .await
+                    .map_err(|e| NodegetError::DatabaseError(e.to_string()))?,
+                "token_key",
+            )
+        } else {
+            let username = model
+                .username
+                .ok_or_else(|| NodegetError::NotFound("Target token has no username".to_owned()))?;
+            (
+                delete_token_by_username(username)
+                    .await
+                    .map_err(|e| NodegetError::DatabaseError(e.to_string()))?,
+                "username",
+            )
+        };
+
+        debug!(
+            target: "token",
+            target = %display_target,
+            matched_by,
+            "Token deleted successfully"
+        );
+        let raw = serde_json::value::to_raw_value(&serde_json::json!({
+            "message": format!("Token {display_target} deleted successfully by SuperToken"),
+            "rows_affected": delete_result.rows_affected,
+            "matched_by": matched_by
+        }))
+        .map_err(NodegetError::from)?;
 
         Ok(raw)
     };

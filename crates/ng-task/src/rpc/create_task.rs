@@ -64,11 +64,18 @@ pub async fn create_task(
                 NodegetError::ConfigNotFound("PermissionChecker not initialized".to_owned())
             })?;
 
+        let mut required_permissions = vec![Permission::Task(Task::Create(task_name.to_string()))];
+        if matches!(task_type, TaskEventType::WebShell(_)) {
+            required_permissions.push(Permission::Terminal(
+                ng_core::permission::data_structure::Terminal::Connect,
+            ));
+        }
+
         let is_allowed = provider
             .check_token_limit(
                 &token_or_auth,
                 &[Scope::AgentUuid(target_uuid)],
-                &[Permission::Task(Task::Create(task_name.to_string()))],
+                &required_permissions,
             )
             .await?;
 
@@ -119,10 +126,10 @@ pub async fn create_task(
         debug!(target: "task", id = task_id, "Task created");
 
         // Ensure the uuid is registered in the monitoring_uuid table (authoritative Agent table)
-        if let Some(uuid_provider) = crate::rpc::monitoring_uuid_provider() {
-            if let Err(e) = uuid_provider.get_or_insert(target_uuid).await {
-                warn!(target: "task", uuid = %target_uuid, error = %e, "Failed to register monitoring_uuid; agent will re-register on next report");
-            }
+        if let Some(uuid_provider) = crate::rpc::monitoring_uuid_provider()
+            && let Err(e) = uuid_provider.get_or_insert(target_uuid).await
+        {
+            warn!(target: "task", uuid = %target_uuid, error = %e, "Failed to register monitoring_uuid; agent will re-register on next report");
         }
 
         let task = TaskEvent {
